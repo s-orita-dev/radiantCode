@@ -298,3 +298,10 @@ src/radiant/loop/
 ## 11. 実装メモ
 
 (実装者が追記する)
+
+### L0(2026-11-15)
+- `loop.toml` は環境変数による上書きをしない。採点方法や保護パスが実行環境によって変わるのを避けるため。
+- `[eval]` は `builtin` と `command` を両方省略すると `builtin = "pytest"` になる。両方を指定するとエラー。
+- パス(`goal.spec`、`guard.protected`)は、プロジェクト内の相対パスに限定した(絶対パス、ドライブ指定、`..` はエラー)。
+- `[plateau]` のしきい値は `retry_with_history < decompose_after < escalate_after < park_after` を検証する。
+- `radiant loop init` は `radiant.toml` を読まない(対象プロジェクトで実行するため)。`.gitignore` に `.loop/` がなければ追記し、git リポジトリでない場合は注意を表示する。既存の `loop.toml` は上書きしない。

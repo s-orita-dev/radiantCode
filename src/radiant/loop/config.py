@@ -1,0 +1,223 @@
+"""対象プロジェクトの loop.toml の型と読み込み(docs/LOOP_PLAN.md 4.2)。
+
+radiant.toml と違い、環境変数による上書きは行わない。ループの設定は対象プロジェクトに
+固定されたもので、実行環境によって採点方法や保護パスが変わるのを避けるため。
+"""
+
+import tomllib
+from pathlib import Path, PurePosixPath
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from radiant.config import Section
+
+CONFIG_NAME = "loop.toml"
+STATE_DIR_NAME = ".loop"
+# 設定に関係なく常に保護するパス。ループ自身の設定・状態・生成物を radiant に書き換えさせない。
+ALWAYS_PROTECTED = (CONFIG_NAME, f"{STATE_DIR_NAME}/**", "PROGRESS.md")
+
+
+def _check_relative(value: str, label: str) -> str:
+    """プロジェクト内を指す相対パス(区切りは /)であることを確認する。"""
+    if not value.strip():
+        raise ValueError(f"{label} に空の値は指定できません")
+    path = PurePosixPath(value.replace("\\", "/"))
+    if path.is_absolute() or ":" in value or ".." in path.parts:
+        raise ValueError(f"{label} はプロジェクト内の相対パスにしてください: {value}")
+    return value
+
+
+class GoalConfig(Section):
+    spec: str = "docs/SPEC.md"
+
+    @model_validator(mode="after")
+    def check_spec(self):
+        _check_relative(self.spec, "goal.spec")
+        return self
+
+
+class EvalConfig(Section):
+    # builtin と command はどちらか一方だけを指定する。両方とも省略したら builtin = "pytest"。
+    builtin: Literal["pytest"] | None = None
+    pytest_command: list[str] = Field(default_factory=lambda: ["uv", "run", "pytest"])
+    command: list[str] = Field(default_factory=list)
+    timeout_secs: float = Field(default=600, gt=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_builtin(cls, data):
+        # どちらも省略された場合だけ同梱の pytest 評価器を使う。after で代入すると
+        # validate_assignment により検証が再実行されるため、入力の段階で補う。
+        if isinstance(data, dict) and "builtin" not in data and not data.get("command"):
+            return {**data, "builtin": "pytest"}
+        return data
+
+    @model_validator(mode="after")
+    def check_method(self):
+        if self.builtin is not None and self.command:
+            raise ValueError("eval.builtin と eval.command は同時に指定できません")
+        if self.builtin is None and not self.command:
+            raise ValueError("eval.builtin か eval.command のどちらかを指定してください")
+        for name in ("pytest_command", "command"):
+            if any(not part.strip() for part in getattr(self, name)):
+                raise ValueError(f"eval.{name} に空の要素は指定できません")
+        if not self.pytest_command:
+            raise ValueError("eval.pytest_command は空にできません")
+        return self
+
+
+class LoopGuardConfig(Section):
+    protected: list[str] = Field(
+        default_factory=lambda: ["tests/**", "conftest.py", "pyproject.toml"]
+    )
+
+    @model_validator(mode="after")
+    def check_paths(self):
+        for pattern in self.protected:
+            _check_relative(pattern, "guard.protected")
+        return self
+
+    @property
+    def all_protected(self) -> list[str]:
+        """設定値に常時保護のパスを加えたもの(重複は除く)。"""
+        return list(dict.fromkeys([*ALWAYS_PROTECTED, *self.protected]))
+
+
+class BudgetConfig(Section):
+    iteration_timeout_secs: float = Field(default=1800, gt=0)
+    max_turns: int = Field(default=80, ge=1)
+    max_iterations: int = Field(default=0, ge=0)  # 0 = 無制限
+    max_hours: float = Field(default=0, ge=0)  # 0 = 無制限
+
+
+class PlateauConfig(Section):
+    retry_with_history: int = Field(default=2, ge=1)
+    decompose_after: int = Field(default=4, ge=1)
+    escalate_after: int = Field(default=6, ge=1)
+    park_after: int = Field(default=8, ge=1)
+    stall_iterations: int = Field(default=20, ge=1)
+
+    @model_validator(mode="after")
+    def check_order(self):
+        # 打開レベルは 1 → 2 → 3 → 4 の順に上がる前提。順序が崩れると、
+        # 例えば分解する前に保留になり、打開策が試されないまま項目が放置される。
+        thresholds = [
+            self.retry_with_history,
+            self.decompose_after,
+            self.escalate_after,
+            self.park_after,
+        ]
+        if any(a >= b for a, b in zip(thresholds, thresholds[1:], strict=False)):
+            raise ValueError(
+                "plateau は retry_with_history < decompose_after < escalate_after < park_after "
+                "にしてください"
+            )
+        return self
+
+
+class EscalationConfig(Section):
+    # 初版の既定は stop。claude は利用者の Claude の利用枠を消費するため、明示的に選ばせる。
+    mode: Literal["stop", "claude", "off"] = "stop"
+    max_calls: int = Field(default=5, ge=0)
+
+
+class LoopConfig(Section):
+    root: Path
+    goal: GoalConfig = Field(default_factory=GoalConfig)
+    eval: EvalConfig = Field(default_factory=EvalConfig)
+    guard: LoopGuardConfig = Field(default_factory=LoopGuardConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    plateau: PlateauConfig = Field(default_factory=PlateauConfig)
+    escalation: EscalationConfig = Field(default_factory=EscalationConfig)
+
+    @property
+    def state_dir(self) -> Path:
+        return self.root / STATE_DIR_NAME
+
+    @property
+    def spec_path(self) -> Path:
+        return self.root / self.goal.spec
+
+
+def load_loop_config(project_dir: Path | str) -> LoopConfig:
+    root = Path(project_dir).resolve()
+    path = root / CONFIG_NAME
+    if not path.is_file():
+        raise ValueError(f"{path} がありません。radiant loop init で作成してください")
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    data["root"] = root
+    return LoopConfig.model_validate(data)
+
+
+TEMPLATE = """\
+# radiant loop の設定(docs/LOOP_PLAN.md 4.2)。
+# このファイルはループ中は保護され、radiant は変更できない。
+
+[goal]
+spec = "docs/SPEC.md"                 # 仕様書。毎回の指示でパスを渡す
+
+[eval]
+# 採点方法。builtin と command はどちらか一方を指定する
+builtin = "pytest"                    # 同梱評価器。pytest の結果をテストケース単位で採点する
+pytest_command = ["uv", "run", "pytest"]   # --junitxml は radiant が付ける
+# command = ["python", "eval.py"]     # 独自の評価コマンド。最後の行に採点 JSON を出す
+timeout_secs = 600
+
+[guard]
+# 変更すると試行が失格になるパス(glob)。loop.toml / .loop/** / PROGRESS.md は常に保護される
+protected = ["tests/**", "conftest.py", "pyproject.toml"]
+
+[budget]
+iteration_timeout_secs = 1800         # 1 試行の制限時間
+max_turns = 80                        # 1 試行あたりの Claude Code のターン数
+max_iterations = 0                    # 0 = 無制限
+max_hours = 0                         # 0 = 無制限
+
+[plateau]
+# 同じ項目の連続失敗回数で、打開レベルを上げる(この順に大きくすること)
+retry_with_history = 2                # レベル 1: 失敗した方法を示し、別の方法を強制
+decompose_after = 4                   # レベル 2: 調査専用の試行でタスクを分解
+escalate_after = 6                    # レベル 3: escalation.mode に従う
+park_after = 8                        # レベル 4: 保留して他の項目へ
+stall_iterations = 20                 # 全体でこの回数コミットがなければ停止
+
+[escalation]
+# stop: 停止して知らせる / claude: Claude にヒントを書かせる / off
+mode = "stop"
+max_calls = 5                         # 1 回の run で Claude を呼ぶ上限
+"""
+
+
+def init_project(project_dir: Path | str) -> list[str]:
+    """loop.toml の雛形と .loop/ を作り、.loop/ を .gitignore に加える。
+
+    既存の loop.toml は上書きしない。行った操作の説明を返す。
+    """
+    root = Path(project_dir).resolve()
+    if not root.is_dir():
+        raise ValueError(f"ディレクトリがありません: {root}")
+    config_path = root / CONFIG_NAME
+    if config_path.exists():
+        raise ValueError(f"{config_path} はすでにあります。上書きはしません")
+    done = []
+    config_path.write_text(TEMPLATE, encoding="utf-8")
+    done.append(f"作成: {config_path}")
+    state_dir = root / STATE_DIR_NAME
+    if not state_dir.exists():
+        state_dir.mkdir()
+        done.append(f"作成: {state_dir}")
+    # .loop/ にはログや radiant の出力が溜まるため、対象プロジェクトの git 管理から外す
+    gitignore = root / ".gitignore"
+    entry = f"{STATE_DIR_NAME}/"
+    lines = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.exists() else []
+    if not any(line.strip() in {entry, STATE_DIR_NAME, f"/{entry}"} for line in lines):
+        prefix = "" if not lines or gitignore.read_bytes().endswith(b"\n") else "\n"
+        with gitignore.open("a", encoding="utf-8") as handle:
+            handle.write(f"{prefix}{entry}\n")
+        done.append(f"追記: {gitignore} に {entry}")
+    if not (root / ".git").exists():
+        done.append(
+            "注意: git リポジトリではありません。radiant loop run の前に git init が必要です"
+        )
+    return done
