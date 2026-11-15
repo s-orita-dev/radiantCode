@@ -58,6 +58,26 @@ def _approaches(approaches: list[Approach]) -> list[str]:
     return lines
 
 
+def _last_regression(approaches: list[Approach]) -> list[str]:
+    """直前の試行が後退で不採用になっていれば、壊した項目を伝える(レベル 0 でも渡す)。
+
+    L5 の実地試験で、何を壊したかを知らないまま同じ項目を続けて壊す試行が続いた。
+    過去の方法の一覧はレベル 1 から渡すが、壊した項目は次の試行ですぐ役立つため先に渡す。
+    """
+    if not approaches or approaches[-1].reason != "regression" or not approaches[-1].detail:
+        return []
+    last = approaches[-1]
+    return [
+        "",
+        "## 前回の試行で壊した項目",
+        "",
+        f"前回の試行({last.approach})は、合格していた次の項目を壊したため破棄されました:",
+        last.detail,
+        "",
+        "これらの項目も合格したままになるよう、実装する前に該当するテストの入力と期待値を確認してください。",
+    ]
+
+
 def _rules(config: LoopConfig) -> list[str]:
     protected = ", ".join(config.guard.all_protected)
     return [
@@ -65,6 +85,8 @@ def _rules(config: LoopConfig) -> list[str]:
         "## ルール",
         "",
         "- すでに合格している項目を壊すと、この試行はすべて破棄されます。",
+        "- テストの入力や期待値を条件分岐などでそのまま実装に書く(決め打ちする)ことは"
+        "禁止です。検出すると試行はすべて破棄されます。仕様に沿って一般的に動く実装にしてください。",
         f"- 次のパスは変更禁止です。変更すると試行はすべて破棄されます: {protected}",
         "- git commit / push / ブランチの切り替えはしないでください。",
         "- radiant stop など、推論バックエンドを止める操作はしないでください。",
@@ -88,6 +110,8 @@ def implement_prompt(
         lines += _approaches(approaches)
         if approaches:
             lines += ["", "**上の方法とは異なる方法をとってください。** 同じ方法は失敗します。"]
+    else:
+        lines += _last_regression(approaches)
     if action == Action.RETRY_PARKED:
         lines += [
             "",
@@ -175,3 +199,11 @@ def escalation_report(
     if subtasks:
         lines += ["", "## 調査で作った手順", "", subtasks.strip()]
     return "\n".join(lines) + "\n"
+
+
+# ファイルを 1 つも変更せずに応答を終えた試行に、同じ会話で送る催促
+NUDGE_PROMPT = (
+    "まだファイルを 1 つも変更していません。分析だけで終わらせず、"
+    "実際にコードを変更して項目を通してください。"
+    "最後の応答の 1 行目には「方法: <今回とった方法を 1 文で>」と書いてください。\n"
+)

@@ -125,3 +125,21 @@ def run_evaluation(config: LoopConfig) -> Evaluation:
         # SyntaxError: XML の解析失敗(ElementTree.ParseError は SyntaxError の派生)。
         logger.warning("評価に失敗しました: %s", exc)
         return Evaluation(error=str(exc))
+
+
+def run_holdout(config: LoopConfig) -> Evaluation | None:
+    """非公開の評価(eval.holdout_command)を実行する。未設定なら None。
+
+    失敗しても例外は投げず、error に理由を入れて返す。
+    """
+    if not config.eval.holdout_command:
+        return None
+    timeout = config.eval.timeout_secs
+    try:
+        result = run_command(config.eval.holdout_command, config.root, timeout)
+        if result.timed_out:
+            return Evaluation(error=f"非公開の評価が {timeout:g} 秒以内に終わりませんでした")
+        return Evaluation(checks=parse_output(result.stdout))
+    except (OSError, ValueError) as exc:
+        logger.warning("非公開の評価に失敗しました: %s", exc)
+        return Evaluation(error=str(exc))

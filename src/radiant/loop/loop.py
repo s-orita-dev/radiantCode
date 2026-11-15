@@ -12,9 +12,9 @@ from collections.abc import Callable, Iterator
 
 import psutil
 
-from radiant.loop import policy, prompts, vcs
+from radiant.loop import literals, policy, prompts, vcs
 from radiant.loop.config import LoopConfig
-from radiant.loop.evaluate import Evaluation, run_evaluation
+from radiant.loop.evaluate import Evaluation, run_evaluation, run_holdout
 from radiant.loop.policy import Action, Decision, Reason, StopReason
 from radiant.loop.runner import RadiantRunner, RunResult
 from radiant.loop.state import (
@@ -72,6 +72,9 @@ class Loop:
         self.log = log
         self.clock = clock
         self.store = Store(config)
+        # 非公開の評価の現在の結果。未設定なら None。採用のたびに更新する
+        self.holdout: Evaluation | None = None
+        self._last_holdout: Evaluation | None = None  # 直前の試行の非公開評価(記録用)
 
     # ---- 開始と再開 ----
 
@@ -119,6 +122,24 @@ class Loop:
         self.store.write_log(state.iteration, result.log)
         return result
 
+    def _nudge(self, state: LoopState, first: RunResult, started: float) -> RunResult:
+        """ファイルを変更せずに終わった試行を、同じ会話で 1 回だけ催促する。
+
+        L5 の実地試験で、原因の分析だけを書いて 1 ターンで終わる試行が全体の 4 割あった。
+        別の試行として数え直すより、分析を引き継いだまま実装させるほうが安い。
+        制限時間は最初の実行と合わせて iteration_timeout_secs に収める。
+        """
+        budget = self.config.budget
+        remaining = budget.iteration_timeout_secs - (self.clock() - started)
+        if not first.session_id or first.timed_out or remaining <= 0:
+            return first
+        self.log("  ファイルの変更がないため、同じ会話で催促します")
+        second = self.runner.run(
+            prompts.NUDGE_PROMPT, self.root, remaining, budget.max_turns, resume=first.session_id
+        )
+        self.store.write_log(state.iteration, first.log + "\n" + second.log)
+        return second
+
     def _implement(
         self, state: LoopState, before: Evaluation, target: str, action: Action
     ) -> tuple[Evaluation, Decision, RunResult]:
@@ -134,25 +155,44 @@ class Loop:
         )
         base = vcs.head(self.root)
         snapshot = self.store.snapshot()
+        started = self.clock()
         result = self._run_radiant(state, prompt)
         vcs.ensure_loop_branch(self.root)  # radiant がブランチを切り替えたら VcsError で止める
         vcs.uncommit(self.root, base)
+        if not result.timed_out and not vcs.changed_paths(self.root, base):
+            result = self._nudge(state, result, started)
+            vcs.ensure_loop_branch(self.root)
+            vcs.uncommit(self.root, base)
 
         tampered = self.store.tampered(snapshot)
         if tampered:
             self.store.restore(snapshot)
         changed = vcs.changed_paths(self.root, base)
-        violations = sorted(
-            set(vcs.protected_violations(changed, self.config.guard.all_protected)) | set(tampered)
-        )
+        protected = self.config.guard.all_protected
+        violations = sorted(set(vcs.protected_violations(changed, protected)) | set(tampered))
+        self._last_holdout = None
         if result.timed_out:
             after, decision = Evaluation(error="timeout"), Decision(False, Reason.TIMEOUT)
         elif violations:
             after = Evaluation(error="skipped")
             decision = policy.judge(before, after, violations)
+        elif not changed:
+            after, decision = Evaluation(error="no change"), Decision(False, Reason.NO_CHANGE)
+        elif hardcoded := self._hardcoded(base, changed):
+            after = Evaluation(error="skipped")
+            # 不採用の理由として radiant に返すため、どの値が問題かを violations に入れる
+            decision = Decision(False, Reason.HARDCODED, violations=tuple(hardcoded))
         else:
             after = run_evaluation(self.config)
             decision = policy.judge(before, after, [])
+            if decision.accepted and self.holdout is not None:
+                holdout_after = run_holdout(self.config)
+                self._last_holdout = holdout_after
+                rejected = policy.judge_holdout(self.holdout, holdout_after)
+                if rejected:
+                    decision = rejected
+                else:
+                    self.holdout = holdout_after
 
         if decision.accepted:
             message = f"loop: iter {state.iteration} {before.score:g}→{after.score:g} {target}"
@@ -160,6 +200,15 @@ class Loop:
         else:
             vcs.discard(self.root, base)
         return after, decision, result
+
+    def _hardcoded(self, base: str, changed: list[str]) -> list[str]:
+        if not self.config.guard.forbid_test_literals:
+            return []
+        found = literals.hardcoded_literals(
+            self.root, base, changed, self.config.guard.all_protected
+        )
+        # 指示や記録が長くなりすぎないよう、表示は短く切る
+        return [value if len(value) <= 80 else value[:77] + "..." for value in found]
 
     def _decompose(self, state: LoopState, before: Evaluation, target: str) -> RunResult:
         check = next(c for c in before.checks if c.id == target)
@@ -187,6 +236,12 @@ class Loop:
             started = self.clock()
             elapsed_before = state.elapsed_secs
             evaluation = run_evaluation(self.config)
+            self.holdout = run_holdout(self.config)
+            if self.holdout is not None:
+                self.log(f"非公開の評価: {self._holdout_score(self.holdout)}")
+                if not self.holdout.ok:
+                    # 設定の誤りなどで採点できない。公開の評価だけで続け、判定には使わない
+                    self.log("非公開の評価が失敗したため、採否の判定には使いません")
             reason = self._loop(state, evaluation, started)
             state.elapsed_secs = elapsed_before + (self.clock() - started)
             state.last_stop = reason.value
@@ -272,6 +327,9 @@ class Loop:
                 detail = ", ".join([*decision.violations, *decision.regressions])[:300]
                 if decision.reason == Reason.EVAL_ERROR:
                     detail = (after.error or "")[:300]
+                elif decision.reason == Reason.HOLDOUT_REGRESSION:
+                    # 非公開の項目の名前や内容は radiant に見せない
+                    detail = "非公開の評価項目が後退しました。汎化していない可能性があります"
                 state.add_approach(
                     target,
                     Approach(
@@ -285,6 +343,14 @@ class Loop:
             self._record(state, target, action, result, decision, evaluation, after)
             if decision.accepted:
                 evaluation = after
+
+    @staticmethod
+    def _holdout_score(evaluation: Evaluation | None) -> str | None:
+        if evaluation is None:
+            return None
+        if not evaluation.ok:
+            return f"error: {evaluation.error}"
+        return f"{evaluation.score:g} / {evaluation.max_score:g}"
 
     def _backend_ready(self) -> bool:
         for attempt in range(1, BACKEND_RETRIES + 1):
@@ -340,6 +406,7 @@ class Loop:
             "num_turns": result.num_turns,
             "radiant_error": result.is_error,
             "timed_out": result.timed_out,
+            "holdout": self._holdout_score(self._last_holdout),
         }
         self.store.append_attempt(record)
         verdict = "採用" if decision and decision.accepted else (record["reason"])

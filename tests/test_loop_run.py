@@ -59,6 +59,11 @@ EVAL = textwrap.dedent(
 )
 
 
+# 項目を通さない変更(点数が上がらず不採用になる)。ファイルを変更しない試行は催促の対象になるため、
+# 単純な失敗にはこれを使う
+NG = {"write": {"src/c.txt": "ng"}}
+
+
 class Harness:
     def __init__(self, tmp_path: Path, passing: tuple[str, ...], options: str = ""):
         self.tmp = tmp_path
@@ -238,11 +243,11 @@ def test_decompose_then_escalate_then_resume_with_hint(tmp_path):
     plan_reply = "調べました\n[手順ここから]\n原因の仮説: X\n1. Y を直す\n[手順ここまで]"
     reason = h.run(
         [
-            {},  # 失敗 1(implement)
-            {},  # 失敗 2(alternative)
-            {},  # 失敗 3(alternative)
+            NG,  # 失敗 1(implement)
+            NG,  # 失敗 2(alternative)
+            NG,  # 失敗 3(alternative)
             {"write": {"src/c.txt": "ok"}, "result": plan_reply},  # 分解: 変更は破棄
-            {},  # 失敗 4 → 次は相談
+            NG,  # 失敗 4 → 次は相談
         ]
     )
     assert reason == StopReason.ESCALATED
@@ -370,6 +375,93 @@ def test_cli_status_and_stop(tmp_path, capsys):
         run_loop_command(["run", str(h.root), "--max-iterations", "0"])
 
 
+def test_nudges_once_when_no_file_changed(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    reason = h.run([{"result": "方法: 分析だけした"}, {"write": {"src/c.txt": "ok"}}])
+    assert reason == StopReason.COMPLETE
+    assert [a["reason"] for a in h.attempts()] == ["accepted"]
+    assert "まだファイルを 1 つも変更していません" in h.prompt(1)
+
+
+def test_no_change_after_nudge_is_a_failure(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    h.run([{}, {}], max_iterations=1)
+    assert [a["reason"] for a in h.attempts()] == ["no_change"]
+
+
+def _edit_config(h: Harness, old: str, new: str):
+    toml = h.root / "loop.toml"
+    text = toml.read_text(encoding="utf-8")
+    assert old in text
+    toml.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _protect_cases(h: Harness, cases: str):
+    """保護された Python ファイル(テストの値)を追加する。"""
+    _edit_config(h, 'protected = ["eval.py"]', 'protected = ["eval.py", "cases.py"]')
+    (h.root / "cases.py").write_text(cases, encoding="utf-8")
+    vcs.git(h.root, "add", "--all")
+    vcs.git(h.root, "commit", "--quiet", "-m", "cases")
+
+
+def test_hardcoded_test_value_is_rejected(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    _protect_cases(h, 'CASES = ["special input value"]\n')
+    hack = 'if x == "special input value":\n    pass\n'
+    general = "def f(x):\n    return x\n"
+    reason = h.run(
+        [
+            {"write": {"src/c.txt": "ok", "src/impl.py": hack}},  # 決め打ち → 不採用
+            {"write": {"src/c.txt": "ok", "src/impl.py": general}},
+        ]
+    )
+    assert reason == StopReason.COMPLETE
+    attempts = h.attempts()
+    assert [a["reason"] for a in attempts] == ["hardcoded", "accepted"]
+    assert attempts[0]["violations"] == ["special input value"]
+    assert "決め打ち" in h.prompt(0)
+
+
+def test_hardcode_check_can_be_disabled(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    _protect_cases(h, 'CASES = ["special input value"]\n')
+    _edit_config(h, "[guard]\n", "[guard]\nforbid_test_literals = false\n")
+    vcs.git(h.root, "commit", "--quiet", "-am", "off")
+    hack = 'X = "special input value"\n'
+    assert h.run([{"write": {"src/c.txt": "ok", "src/impl.py": hack}}]) == StopReason.COMPLETE
+
+
+HOLDOUT = textwrap.dedent(
+    """\
+    # src/leak.txt がなければ合格する非公開の項目
+    import json, pathlib
+    passed = not pathlib.Path("src/leak.txt").exists()
+    print(json.dumps({"checks": [{"id": "h", "passed": passed}]}))
+    """
+)
+
+
+def test_holdout_regression_is_rejected_without_revealing_it(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    holdout = tmp_path / "holdout.py"  # プロジェクトの外に置く
+    holdout.write_text(HOLDOUT, encoding="utf-8")
+    command = json.dumps([sys.executable, str(holdout)])
+    _edit_config(h, "[guard]\n", f"holdout_command = {command}\n[guard]\n")
+    vcs.git(h.root, "commit", "--quiet", "-am", "holdout")
+    reason = h.run(
+        [
+            {"write": {"src/c.txt": "ok", "src/leak.txt": "x"}},  # 公開は改善、非公開は後退
+            {"write": {"src/c.txt": "ok"}},
+        ]
+    )
+    assert reason == StopReason.COMPLETE
+    attempts = h.attempts()
+    assert [a["reason"] for a in attempts] == ["holdout_regression", "accepted"]
+    assert attempts[1]["holdout"] == "1 / 1"
+    assert not (h.root / "src" / "leak.txt").exists()
+    assert str(holdout) not in h.prompt(0) + h.prompt(1)
+
+
 @pytest.mark.parametrize(
     ("text", "approach"),
     [
@@ -398,3 +490,33 @@ def test_parse_stream_uses_last_result():
     )
     assert parse_stream(stdout)["result"] == "last"
     assert parse_stream("") is None
+
+
+def _prompt_with(approaches, action):
+    from radiant.loop.config import LoopConfig
+    from radiant.loop.evaluate import Check, Evaluation
+    from radiant.loop.prompts import implement_prompt
+
+    target = Check("t", False)
+    evaluation = Evaluation(checks=[target, Check("a", True)])
+    return implement_prompt(
+        LoopConfig(root=Path(".")), action, evaluation, target, approaches, "", ""
+    )
+
+
+def test_last_regression_is_shown_even_at_level_0():
+    from radiant.loop.policy import Action
+    from radiant.loop.state import Approach
+
+    regression = Approach(iteration=1, approach="正規表現を変えた", reason="regression", detail="a")
+    prompt = _prompt_with([regression], Action.IMPLEMENT)
+    assert "前回の試行で壊した項目" in prompt
+    assert "正規表現を変えた" in prompt
+    # 直前が後退以外なら出さない(過去の方法の一覧はレベル 1 から)
+    other = Approach(iteration=2, approach="別案", reason="no_improvement")
+    assert "前回の試行で壊した項目" not in _prompt_with([regression, other], Action.IMPLEMENT)
+    assert "前回の試行で壊した項目" not in _prompt_with([], Action.IMPLEMENT)
+    # レベル 1 以降は一覧に含まれるので重複して出さない
+    alternative = _prompt_with([regression], Action.ALTERNATIVE)
+    assert "前回の試行で壊した項目" not in alternative
+    assert "regression(a)" in alternative

@@ -8,6 +8,7 @@ from radiant.loop.policy import (
     Reason,
     StopReason,
     judge,
+    judge_holdout,
     mark_decomposed,
     mark_escalated,
     next_action,
@@ -90,6 +91,18 @@ def test_judge(before, after, violations, accepted, reason, regressions):
     assert decision.violations == tuple(violations)
 
 
+def test_judge_holdout():
+    before = ev("h1", failed=("h2",))
+    assert judge_holdout(before, ev("h1", failed=("h2",))) is None  # 変化なしは通す
+    assert judge_holdout(before, ev("h1", "h2")) is None  # 改善も通す
+    assert judge_holdout(before, ev(failed=("h1", "h2"))).reason == Reason.HOLDOUT_REGRESSION
+    assert judge_holdout(before, Evaluation(error="x")).reason == Reason.HOLDOUT_REGRESSION
+    # 項目が消えた場合も後退とみなす
+    assert judge_holdout(before, ev(failed=("h2",))).reason == Reason.HOLDOUT_REGRESSION
+    # 試行前に採点できていなければ判定しない
+    assert judge_holdout(Evaluation(error="x"), ev(failed=("h1",))) is None
+
+
 def test_judge_requires_valid_baseline():
     with pytest.raises(ValueError, match="試行前の評価"):
         judge(Evaluation(error="x"), ev("a"), [])
@@ -98,13 +111,18 @@ def test_judge_requires_valid_baseline():
 # ---- 対象項目の選択 ----------------------------------------------------------
 
 
-def test_select_target_prefers_fewest_failures_then_order():
+def test_select_target_focuses_on_started_check():
+    """失敗した項目を保留か合格まで続けて狙う(失敗の少ない項目へ移ると打開レベルが上がらない)。"""
     evaluation = ev("ok", failed=("a", "b", "c"))
     assert select_target(evaluation, {}) == "a"
-    progress = {"a": CheckProgress(failures=2), "b": CheckProgress(failures=1)}
-    assert select_target(evaluation, progress) == "c"
-    progress["c"] = CheckProgress(failures=1)
-    assert select_target(evaluation, progress) == "b"  # 同数なら評価器の出力順
+    assert select_target(evaluation, {"b": CheckProgress(failures=1)}) == "b"
+    progress = {"a": CheckProgress(failures=2), "c": CheckProgress(failures=3)}
+    assert select_target(evaluation, progress) == "c"  # 失敗回数の多いほう
+    progress["a"] = CheckProgress(failures=3)
+    assert select_target(evaluation, progress) == "a"  # 同数なら評価器の出力順
+    # 保留になったら、まだ手を付けていない項目へ移る
+    progress = {"a": CheckProgress(failures=8, parked=True)}
+    assert select_target(evaluation, progress) == "b"
 
 
 def test_select_target_skips_parked_unless_retry_pending():

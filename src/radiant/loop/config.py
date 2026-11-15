@@ -45,6 +45,10 @@ class EvalConfig(Section):
     pytest_command: list[str] = Field(default_factory=lambda: ["uv", "run", "pytest"])
     command: list[str] = Field(default_factory=list)
     timeout_secs: float = Field(default=600, gt=0)
+    # 非公開の評価(任意)。出力形式は command と同じ JSON。radiant への指示には含めず、
+    # 項目が後退した変更を採用しない(決め打ちなど、汎化していない変更を防ぐ)。
+    # 評価項目は radiant が読めないよう、プロジェクトの外に置くことを想定している。
+    holdout_command: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -61,7 +65,7 @@ class EvalConfig(Section):
             raise ValueError("eval.builtin と eval.command は同時に指定できません")
         if self.builtin is None and not self.command:
             raise ValueError("eval.builtin か eval.command のどちらかを指定してください")
-        for name in ("pytest_command", "command"):
+        for name in ("pytest_command", "command", "holdout_command"):
             if any(not part.strip() for part in getattr(self, name)):
                 raise ValueError(f"eval.{name} に空の要素は指定できません")
         if not self.pytest_command:
@@ -73,6 +77,9 @@ class LoopGuardConfig(Section):
     protected: list[str] = Field(
         default_factory=lambda: ["tests/**", "conftest.py", "pyproject.toml"]
     )
+    # 保護パスの Python ファイルにある文字列リテラルを、実装にそのまま書いた変更を
+    # 決め打ちとして採用しない(literals.py)
+    forbid_test_literals: bool = True
 
     @model_validator(mode="after")
     def check_paths(self):
@@ -165,11 +172,15 @@ builtin = "pytest"                    # 同梱評価器。pytest の結果をテ
 pytest_command = ["uv", "run", "pytest"]   # --junitxml は radiant が付ける
 # command = ["python", "eval.py"]     # 独自の評価コマンド。最後の行に採点 JSON を出す
 timeout_secs = 600
+# holdout_command = ["python", "../holdout/eval.py"]  # 非公開の評価(任意)。出力は command と同じ
+#                                     # JSON。項目が後退した変更を採用しない。プロジェクトの外に置く
 
 [guard]
 # 変更すると試行が失格になるパス(glob)。
 # loop.toml / .loop/** / PROGRESS.md / .gitignore は常に保護される
 protected = ["tests/**", "conftest.py", "pyproject.toml"]
+# 保護パスの .py にある文字列をそのまま実装に書く変更(決め打ち)を採用しない
+forbid_test_literals = true
 
 [budget]
 iteration_timeout_secs = 1800         # 1 試行の制限時間

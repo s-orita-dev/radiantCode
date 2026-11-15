@@ -59,8 +59,13 @@ class RadiantRunner:
         self.command = command or [sys.executable, "-m", "radiant.cli"]
         self.radiant_config = radiant_config
 
-    def run(self, prompt: str, cwd: Path, timeout: float, max_turns: int) -> RunResult:
+    def run(
+        self, prompt: str, cwd: Path, timeout: float, max_turns: int, resume: str | None = None
+    ) -> RunResult:
+        """resume を指定すると、そのセッションの続きとして prompt を送る。"""
         args = ["-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns)]
+        if resume:
+            args += ["--resume", resume]
         result = run_command(
             [*self.command, *args],
             cwd,

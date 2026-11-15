@@ -40,6 +40,9 @@ class Reason(StrEnum):
     REGRESSION = "regression"
     NO_IMPROVEMENT = "no_improvement"
     TIMEOUT = "timeout"  # 1 試行の制限時間を超えた(loop.py が判定する)
+    NO_CHANGE = "no_change"  # 催促しても、ファイルを 1 つも変更しなかった(loop.py が判定する)
+    HARDCODED = "hardcoded"  # テストの値をそのまま実装に書いた(決め打ち)
+    HOLDOUT_REGRESSION = "holdout_regression"  # 非公開の評価項目が後退した
 
 
 @dataclass(frozen=True)
@@ -71,19 +74,48 @@ def judge(before: Evaluation, after: Evaluation, violations: list[str]) -> Decis
     return Decision(True, Reason.ACCEPTED)
 
 
+def judge_holdout(before: Evaluation, after: Evaluation) -> Decision | None:
+    """非公開の評価(eval.holdout_command)による追加の判定。不採用にするなら Decision を返す。
+
+    公開の評価項目だけを見ると、テストの入力を決め打ちして点数を上げる変更も採用されて
+    しまう。非公開の項目が後退した変更は、汎化していない疑いがあるため採用しない。
+    試行前の非公開評価が失敗している場合は判定できないので、何もしない。
+    """
+    if not before.ok:
+        return None
+    if not after.ok:
+        return Decision(False, Reason.HOLDOUT_REGRESSION)
+    regressions = tuple(sorted(before.passed_ids - after.passed_ids))
+    if regressions or after.score < before.score - SCORE_EPSILON:
+        return Decision(False, Reason.HOLDOUT_REGRESSION)
+    return None
+
+
 def _eligible(progress: CheckProgress) -> bool:
     return not progress.parked or progress.retry_pending
 
 
 def select_target(evaluation: Evaluation, progress: dict[str, CheckProgress]) -> str | None:
-    """次に取り組む項目。不合格かつ保留でない(または再挑戦できる)項目のうち、
-    失敗回数が最も少ないもの。同数なら評価器の出力順。候補がなければ None。"""
+    """次に取り組む項目。候補は不合格かつ保留でない(または再挑戦できる)項目。
+
+    取り組み中(失敗が 1 回以上)の項目があれば、失敗回数が最も多いものを続けて狙う。
+    なければ評価器の出力順で最初の項目。候補がなければ None。
+
+    失敗回数が少ない項目を優先すると、失敗のたびに対象が次の項目へ移り、どの項目も
+    失敗 1 回のまま一巡するため、打開レベル(別案・分解・相談・保留)が発動しない
+    (L5 の実地試験で確認した)。保留になるか合格するまで同じ項目に集中させる。
+    """
     candidates = [
-        (progress.get(check.id, CheckProgress()).failures, index, check.id)
+        (progress.get(check.id, CheckProgress()), index, check.id)
         for index, check in enumerate(evaluation.failed)
         if _eligible(progress.get(check.id, CheckProgress()))
     ]
-    return min(candidates)[2] if candidates else None
+    if not candidates:
+        return None
+    started = [c for c in candidates if c[0].failures > 0]
+    if started:
+        return min(started, key=lambda c: (-c[0].failures, c[1]))[2]
+    return candidates[0][2]
 
 
 def next_action(
