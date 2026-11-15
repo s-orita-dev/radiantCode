@@ -1,0 +1,346 @@
+"""メインループ(docs/LOOP_PLAN.md 3 章、5.1)。
+
+判断は policy.py、採点は evaluate.py、git 操作は vcs.py、記録は state.py に任せ、
+ここでは順序と例外時の扱いだけを書く。
+"""
+
+import contextlib
+import logging
+import os
+import time
+from collections.abc import Callable, Iterator
+
+import psutil
+
+from radiant.loop import policy, prompts, vcs
+from radiant.loop.config import LoopConfig
+from radiant.loop.evaluate import Evaluation, run_evaluation
+from radiant.loop.policy import Action, Decision, Reason, StopReason
+from radiant.loop.runner import RadiantRunner, RunResult
+from radiant.loop.state import (
+    ESCALATION_FILE,
+    HINTS_DIR,
+    LOCK_FILE,
+    SUBTASKS_DIR,
+    Approach,
+    LoopState,
+    ScorePoint,
+    Store,
+    check_key,
+)
+
+logger = logging.getLogger(__name__)
+BACKEND_RETRIES = 3
+
+
+class LoopError(RuntimeError):
+    pass
+
+
+@contextlib.contextmanager
+def project_lock(store: Store) -> Iterator[None]:
+    """同じプロジェクトでループを二重に起動しない。前回の異常終了で残ったロックは引き継ぐ。"""
+    path = store.path(LOCK_FILE)
+    store.dir.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            pid = int(path.read_text(encoding="utf-8").strip())
+        except ValueError:
+            pid = -1
+        if pid != os.getpid() and pid > 0 and psutil.pid_exists(pid):
+            raise LoopError(f"このプロジェクトではループが実行中です(PID {pid})")
+    path.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
+class Loop:
+    def __init__(
+        self,
+        config: LoopConfig,
+        runner: RadiantRunner,
+        ensure_backend: Callable[[], None],
+        log: Callable[[str], None] = print,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.config = config
+        self.root = config.root
+        self.runner = runner
+        self.ensure_backend = ensure_backend
+        self.log = log
+        self.clock = clock
+        self.store = Store(config)
+
+    # ---- 開始と再開 ----
+
+    def _prepare(self) -> LoopState:
+        if not vcs.is_repository(self.root):
+            raise LoopError(f"{self.root} は git リポジトリではありません")
+        state = self.store.load()
+        if state is None:
+            if not vcs.is_clean(self.root):
+                raise LoopError(
+                    "未コミットの変更があります。"
+                    "コミットしてから radiant loop run を実行してください"
+                )
+            origin = vcs.current_branch(self.root) or vcs.head(self.root)
+            branch = f"{vcs.BRANCH_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}"
+            vcs.create_branch(self.root, branch)
+            state = LoopState(
+                branch=branch,
+                origin_branch=origin,
+                started_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            )
+            self.store.save(state)
+            self.log(f"ループ用ブランチ {branch} を作成しました(開始元: {origin})")
+            return state
+        current = vcs.current_branch(self.root)
+        if current != state.branch:
+            if not vcs.is_clean(self.root):
+                raise LoopError(
+                    f"再開するにはブランチ {state.branch} に戻る必要がありますが、"
+                    f"現在のブランチ {current or 'detached HEAD'} に未コミットの変更があります"
+                )
+            vcs.git(self.root, "switch", state.branch)
+        elif not vcs.is_clean(self.root):
+            # 前回の試行が中断された残り。ループ用ブランチ上なので、直前のコミットに戻してよい
+            vcs.discard(self.root, vcs.head(self.root))
+            self.log("中断された試行の変更を破棄しました")
+        self.log(f"ブランチ {state.branch} で再開します(試行 {state.iteration} 回目から)")
+        return state
+
+    # ---- 1 回の試行 ----
+
+    def _run_radiant(self, state: LoopState, prompt: str) -> RunResult:
+        budget = self.config.budget
+        result = self.runner.run(prompt, self.root, budget.iteration_timeout_secs, budget.max_turns)
+        self.store.write_log(state.iteration, result.log)
+        return result
+
+    def _implement(
+        self, state: LoopState, before: Evaluation, target: str, action: Action
+    ) -> tuple[Evaluation, Decision, RunResult]:
+        check = next(c for c in before.checks if c.id == target)
+        prompt = prompts.implement_prompt(
+            self.config,
+            action,
+            before,
+            check,
+            state.approaches.get(target, []),
+            self.store.read_note(SUBTASKS_DIR, target),
+            self.store.read_note(HINTS_DIR, target),
+        )
+        base = vcs.head(self.root)
+        snapshot = self.store.snapshot()
+        result = self._run_radiant(state, prompt)
+        vcs.ensure_loop_branch(self.root)  # radiant がブランチを切り替えたら VcsError で止める
+        vcs.uncommit(self.root, base)
+
+        tampered = self.store.tampered(snapshot)
+        if tampered:
+            self.store.restore(snapshot)
+        changed = vcs.changed_paths(self.root, base)
+        violations = sorted(
+            set(vcs.protected_violations(changed, self.config.guard.all_protected)) | set(tampered)
+        )
+        if result.timed_out:
+            after, decision = Evaluation(error="timeout"), Decision(False, Reason.TIMEOUT)
+        elif violations:
+            after = Evaluation(error="skipped")
+            decision = policy.judge(before, after, violations)
+        else:
+            after = run_evaluation(self.config)
+            decision = policy.judge(before, after, [])
+
+        if decision.accepted:
+            message = f"loop: iter {state.iteration} {before.score:g}→{after.score:g} {target}"
+            vcs.commit_all(self.root, message)
+        else:
+            vcs.discard(self.root, base)
+        return after, decision, result
+
+    def _decompose(self, state: LoopState, before: Evaluation, target: str) -> RunResult:
+        check = next(c for c in before.checks if c.id == target)
+        prompt = prompts.decompose_prompt(
+            self.config, before, check, state.approaches.get(target, [])
+        )
+        base = vcs.head(self.root)
+        snapshot = self.store.snapshot()
+        result = self._run_radiant(state, prompt)
+        vcs.ensure_loop_branch(self.root)
+        # 調査専用の試行なので、ファイルの変更はすべて捨て、応答の手順だけを残す
+        self.store.restore(snapshot)
+        vcs.discard(self.root, base)
+        plan = prompts.extract_plan(result.text)
+        if plan:
+            self.store.write_note(SUBTASKS_DIR, target, plan)
+        return result
+
+    # ---- メインループ ----
+
+    def run(self) -> StopReason:
+        with project_lock(self.store):
+            self.store.clear_stop()
+            state = self._prepare()
+            started = self.clock()
+            elapsed_before = state.elapsed_secs
+            evaluation = run_evaluation(self.config)
+            reason = self._loop(state, evaluation, started)
+            state.elapsed_secs = elapsed_before + (self.clock() - started)
+            state.last_stop = reason.value
+            self.store.save(state)
+            final = run_evaluation(self.config) if reason != StopReason.EVAL_ERROR else evaluation
+            self.store.write_report(state, final, reason.value)
+            self.log(f"停止しました: {reason.value}(報告: {self.store.path('report.md')})")
+            return reason
+
+    def _loop(self, state: LoopState, evaluation: Evaluation, started: float) -> StopReason:
+        # max_iterations / max_hours は「今回の run」に対する上限。再開のたびに数え直す
+        # (CLI の --max-iterations 等で、その実行の長さを決められるようにするため)。
+        run_iterations = 0
+        if evaluation.ok and not state.history:
+            state.history.append(
+                ScorePoint(iteration=0, score=evaluation.score, max_score=evaluation.max_score)
+            )
+        while True:
+            self.store.write_progress(state, evaluation)
+            self.store.save(state)
+            reason = policy.stop_reason(
+                evaluation,
+                state.get_progress(),
+                iterations=run_iterations,
+                iterations_since_commit=state.iterations_since_commit,
+                elapsed_hours=(self.clock() - started) / 3600,
+                stop_requested=self.store.stop_requested(),
+                budget=self.config.budget,
+                plateau=self.config.plateau,
+            )
+            if reason is not None:
+                if reason == StopReason.EVAL_ERROR:
+                    self.log(f"採点できません: {evaluation.error}")
+                return reason
+            if not self._backend_ready():
+                return StopReason.BACKEND_ERROR
+
+            progress = state.get_progress()
+            target = policy.select_target(evaluation, progress)
+            item = progress.get(target, policy.CheckProgress())
+            action = policy.next_action(
+                item, self.config.plateau, self.config.escalation, state.escalation_calls
+            )
+            if action == Action.ESCALATE:
+                # escalation.mode = "claude" は L4 で実装する。それまでは stop と同じ扱い
+                self._escalate(state, evaluation, target)
+                state.set_progress(policy.mark_escalated(progress, target))
+                return StopReason.ESCALATED
+
+            state.iteration += 1
+            run_iterations += 1
+            self.log(f"試行 {state.iteration}: {target}({action.value})")
+            try:
+                if action == Action.DECOMPOSE:
+                    result = self._decompose(state, evaluation, target)
+                    state.set_progress(policy.mark_decomposed(progress, target))
+                    state.iterations_since_commit += 1
+                    self._record(state, target, action, result, None, evaluation, evaluation)
+                    continue
+                after, decision, result = self._implement(state, evaluation, target, action)
+            except vcs.VcsError as exc:
+                self.log(f"git 操作に失敗したため停止します: {exc}")
+                return StopReason.VCS_ERROR
+
+            new_progress = policy.record_attempt(
+                progress, target, decision, evaluation, after, self.config.plateau
+            )
+            if decision.accepted:
+                # 進み具合を初期化した項目は、古い手順・ヒント・失敗した方法も捨てる
+                for check_id in set(progress) - set(new_progress):
+                    self.store.clear_notes(check_id)
+                    state.approaches.pop(check_id, None)
+                state.approaches.pop(target, None)
+                self.store.clear_notes(target)
+                state.iterations_since_commit = 0
+                state.history.append(
+                    ScorePoint(
+                        iteration=state.iteration, score=after.score, max_score=after.max_score
+                    )
+                )
+            else:
+                state.iterations_since_commit += 1
+                detail = ", ".join([*decision.violations, *decision.regressions])[:300]
+                if decision.reason == Reason.EVAL_ERROR:
+                    detail = (after.error or "")[:300]
+                state.add_approach(
+                    target,
+                    Approach(
+                        iteration=state.iteration,
+                        approach=result.approach,
+                        reason=decision.reason.value,
+                        detail=detail,
+                    ),
+                )
+            state.set_progress(new_progress)
+            self._record(state, target, action, result, decision, evaluation, after)
+            if decision.accepted:
+                evaluation = after
+
+    def _backend_ready(self) -> bool:
+        for attempt in range(1, BACKEND_RETRIES + 1):
+            try:
+                self.ensure_backend()
+                return True
+            except Exception as exc:  # 起動失敗の種類は問わず再試行し、記録は残す
+                self.log(f"バックエンドの起動に失敗しました({attempt}/{BACKEND_RETRIES}): {exc}")
+                logger.exception("バックエンドの起動に失敗しました")
+        return False
+
+    def _escalate(self, state: LoopState, evaluation: Evaluation, target: str):
+        check = next(c for c in evaluation.checks if c.id == target)
+        hint_path = f".loop/{HINTS_DIR}/{check_key(target)}.md"
+        report = prompts.escalation_report(
+            self.config,
+            evaluation,
+            check,
+            state.approaches.get(target, []),
+            self.store.read_note(SUBTASKS_DIR, target),
+            hint_path,
+        )
+        # 利用者がそのままヒントを書けるよう、書き込み先のディレクトリを用意しておく
+        self.store.path(HINTS_DIR).mkdir(parents=True, exist_ok=True)
+        path = self.store.path(ESCALATION_FILE)
+        path.write_text(report, encoding="utf-8")
+        self.log(f"相談が必要です: {path}")
+
+    def _record(
+        self,
+        state: LoopState,
+        target: str,
+        action: Action,
+        result: RunResult,
+        decision: Decision | None,
+        before: Evaluation,
+        after: Evaluation,
+    ):
+        record = {
+            "iteration": state.iteration,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "target": target,
+            "action": action.value,
+            "approach": result.approach,
+            "accepted": decision.accepted if decision else None,
+            "reason": decision.reason.value if decision else "decomposed",
+            "violations": list(decision.violations) if decision else [],
+            "regressions": list(decision.regressions) if decision else [],
+            "score_before": before.score,
+            "score_after": after.score if after.ok else None,
+            "max_score": after.max_score if after.ok else before.max_score,
+            "session_id": result.session_id,
+            "num_turns": result.num_turns,
+            "radiant_error": result.is_error,
+            "timed_out": result.timed_out,
+        }
+        self.store.append_attempt(record)
+        verdict = "採用" if decision and decision.accepted else (record["reason"])
+        self.log(f"  → {verdict}(点数 {before.score:g} → {record['score_after']})")

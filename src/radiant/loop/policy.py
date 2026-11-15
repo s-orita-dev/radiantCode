@@ -39,6 +39,7 @@ class Reason(StrEnum):
     EVAL_ERROR = "eval_error"
     REGRESSION = "regression"
     NO_IMPROVEMENT = "no_improvement"
+    TIMEOUT = "timeout"  # 1 試行の制限時間を超えた(loop.py が判定する)
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,10 @@ class StopReason(StrEnum):
     MAX_HOURS = "max_hours"
     STALLED = "stalled"  # stall_iterations 回連続でコミットがない
     ALL_PARKED = "all_parked"  # 不合格の項目がすべて保留
+    # 以下は stop_reason ではなく、loop.py が実行中の状況から判断する
+    ESCALATED = "escalated"  # レベル 3 で利用者の判断を待つ(escalation.mode = "stop")
+    BACKEND_ERROR = "backend_error"  # バックエンドが復旧しない
+    VCS_ERROR = "vcs_error"  # git 操作の失敗、またはループ用ブランチから外れた
 
 
 def stop_reason(

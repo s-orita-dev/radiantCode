@@ -1,0 +1,82 @@
+"""radiant -p の実行と stream-json の解析(docs/LOOP_PLAN.md 5.1)。"""
+
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from radiant.loop.process import run_command
+
+# 最後の応答の「方法: ...」の行。試行の記録と、失敗時の「試して失敗した方法」に使う
+APPROACH = re.compile(r"^\s*方法\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
+
+
+@dataclass
+class RunResult:
+    session_id: str | None
+    text: str  # 最後の応答の本文
+    is_error: bool
+    timed_out: bool
+    num_turns: int | None
+    log: str  # stream-json の全出力(stderr を末尾に付記)
+
+    @property
+    def approach(self) -> str:
+        match = APPROACH.search(self.text)
+        return match.group(1)[:300] if match else "(方法の記載なし)"
+
+
+def parse_stream(stdout: str) -> dict | None:
+    """stream-json の最後の result イベント。見つからなければ None。"""
+    result = None
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            result = event
+    return result
+
+
+def child_environment(radiant_config: Path) -> dict[str, str]:
+    """子の radiant に渡す環境変数。
+
+    - RADIANT_CONFIG: 子は対象プロジェクトで起動するため、ループを起動した radiant.toml を明示する
+    - CLAUDE*: ループを Claude Code の中から起動した場合に、親セッションの通信先や認証情報を
+      子の claude が引き継がないようにする
+    """
+    env = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE")}
+    env["RADIANT_CONFIG"] = str(radiant_config)
+    return env
+
+
+class RadiantRunner:
+    def __init__(self, radiant_config: Path, command: list[str] | None = None):
+        # command はテストで偽の radiant に差し替える。既定はループと同じ Python の radiant
+        self.command = command or [sys.executable, "-m", "radiant.cli"]
+        self.radiant_config = radiant_config
+
+    def run(self, prompt: str, cwd: Path, timeout: float, max_turns: int) -> RunResult:
+        args = ["-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns)]
+        result = run_command(
+            [*self.command, *args],
+            cwd,
+            timeout,
+            env=child_environment(self.radiant_config),
+            stdin_text=prompt,  # 指示は標準入力で渡す(長い日本語をコマンドラインに載せない)
+        )
+        event = parse_stream(result.stdout) or {}
+        log = result.stdout
+        if result.stderr.strip():
+            log += "\n" + json.dumps({"type": "stderr", "text": result.stderr[-20000:]})
+        return RunResult(
+            session_id=event.get("session_id"),
+            text=str(event.get("result") or ""),
+            is_error=bool(event.get("is_error", True)) or result.returncode not in (0, None),
+            timed_out=result.timed_out,
+            num_turns=event.get("num_turns"),
+            log=log,
+        )

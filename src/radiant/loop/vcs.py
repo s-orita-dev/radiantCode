@@ -129,6 +129,17 @@ def commit_all(root: Path, message: str) -> str:
     return head(root)
 
 
+def uncommit(root: Path, base: str):
+    """base 以降のコミットを取り消し、内容は作業ツリーの変更として残す。
+
+    radiant が指示に反してコミットした場合に使う。採用時はループが 1 つのコミットに
+    まとめ直し、不採用時は discard で破棄できるようにするため。
+    """
+    ensure_loop_branch(root)
+    if head(root) != base:
+        git(root, "reset", "--quiet", "--soft", base)
+
+
 def discard(root: Path, base: str):
     """作業ツリーを base コミットの状態に戻す。
 

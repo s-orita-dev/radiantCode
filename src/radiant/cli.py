@@ -27,6 +27,8 @@ Usage:
                   [--timeout 1800] [--max-turns 60] [--output DIR]
   radiant gui [--port PORT] [--no-browser] [--cwd DIR]
   radiant loop init [DIR]
+  radiant loop run [DIR] [--max-iterations N] [--max-hours H]
+  radiant loop status [DIR] | radiant loop stop [DIR]
 
 設定: 環境変数 > radiant.toml > 既定値。RADIANT_CONFIG で設定ファイルを指定できます。
 """
@@ -61,17 +63,9 @@ def run(args: list[str]) -> int:
     if command == "loop":
         # 対象プロジェクトで実行するため、radiant.toml の読み込みはサブコマンドごとに行う
         # (init は radiant.toml を必要としない)。
-        from radiant.loop.config import init_project
+        from radiant.loop.cli import run_loop_command
 
-        parser = argparse.ArgumentParser(prog="radiant loop")
-        sub = parser.add_subparsers(dest="action", required=True)
-        init = sub.add_parser("init", help="loop.toml の雛形と .loop/ を作る")
-        init.add_argument("dir", type=Path, nargs="?", default=Path.cwd())
-        options = parser.parse_args(args[1:])
-        if options.action == "init":
-            for line in init_project(options.dir):
-                print(line)
-        return 0
+        return run_loop_command(args[1:])
     config = load_config()
     manager = ProcessManager(config)
     if command in {"start", "status"}:
