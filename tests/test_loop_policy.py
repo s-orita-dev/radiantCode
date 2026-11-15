@@ -1,0 +1,279 @@
+import pytest
+
+from radiant.loop.config import BudgetConfig, EscalationConfig, PlateauConfig
+from radiant.loop.evaluate import Check, Evaluation
+from radiant.loop.policy import (
+    Action,
+    CheckProgress,
+    Reason,
+    StopReason,
+    judge,
+    mark_decomposed,
+    mark_escalated,
+    next_action,
+    record_attempt,
+    select_target,
+    stop_reason,
+)
+
+PLATEAU = PlateauConfig()  # 2 / 4 / 6 / 8、停滞 20
+
+
+def ev(*passed: str, failed: tuple[str, ...] = (), weights: dict | None = None) -> Evaluation:
+    """合格項目と不合格項目から評価結果を作る(並び順は failed → passed)。"""
+    weights = weights or {}
+    return Evaluation(
+        checks=[Check(i, False, weights.get(i, 1)) for i in failed]
+        + [Check(i, True, weights.get(i, 1)) for i in passed]
+    )
+
+
+# ---- 採否(5.3) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "violations", "accepted", "reason", "regressions"),
+    [
+        # 点数が上がり、後退なし → 採用
+        (ev("a", failed=("b", "c")), ev("a", "b", failed=("c",)), [], True, "accepted", ()),
+        # 保護パス違反は点数に関係なく失格
+        (ev("a", failed=("b",)), ev("a", "b"), ["tests/x.py"], False, "protected_path", ()),
+        # 評価コマンドの失敗
+        (ev("a", failed=("b",)), Evaluation(error="timeout"), [], False, "eval_error", ()),
+        # 1 つ壊して 2 つ通しても不採用(合計点は上がっている)
+        (
+            ev("a", failed=("b", "c")),
+            ev("b", "c", failed=("a",)),
+            [],
+            False,
+            "regression",
+            ("a",),
+        ),
+        # 合格していた項目が消えた場合も後退
+        (ev("a", "z", failed=("b",)), ev("a", "b"), [], False, "regression", ("z",)),
+        # 変化なし
+        (ev("a", failed=("b",)), ev("a", failed=("b",)), [], False, "no_improvement", ()),
+        # 新しい不合格項目が増えただけ(点数は同じ)
+        (ev("a", failed=("b",)), ev("a", failed=("b", "c")), [], False, "no_improvement", ()),
+        # 重み付き: 重い項目を通せば採用
+        (
+            ev("a", failed=("b",), weights={"b": 3}),
+            ev("a", "b", weights={"b": 3}),
+            [],
+            True,
+            "accepted",
+            (),
+        ),
+        # 浮動小数の丸め誤差程度の上昇は改善とみなさない
+        (
+            Evaluation(checks=[Check("a", True, 0.1), Check("b", True, 0.2), Check("c", False)]),
+            Evaluation(
+                checks=[
+                    Check("a", True, 0.1),
+                    Check("b", True, 0.2),
+                    Check("c", False),
+                    Check("d", True, 1e-12),
+                ]
+            ),
+            [],
+            False,
+            "no_improvement",
+            (),
+        ),
+    ],
+)
+def test_judge(before, after, violations, accepted, reason, regressions):
+    decision = judge(before, after, violations)
+    assert decision.accepted is accepted
+    assert decision.reason == Reason(reason)
+    assert decision.regressions == regressions
+    assert decision.violations == tuple(violations)
+
+
+def test_judge_requires_valid_baseline():
+    with pytest.raises(ValueError, match="試行前の評価"):
+        judge(Evaluation(error="x"), ev("a"), [])
+
+
+# ---- 対象項目の選択 ----------------------------------------------------------
+
+
+def test_select_target_prefers_fewest_failures_then_order():
+    evaluation = ev("ok", failed=("a", "b", "c"))
+    assert select_target(evaluation, {}) == "a"
+    progress = {"a": CheckProgress(failures=2), "b": CheckProgress(failures=1)}
+    assert select_target(evaluation, progress) == "c"
+    progress["c"] = CheckProgress(failures=1)
+    assert select_target(evaluation, progress) == "b"  # 同数なら評価器の出力順
+
+
+def test_select_target_skips_parked_unless_retry_pending():
+    evaluation = ev(failed=("a", "b"))
+    progress = {"a": CheckProgress(failures=8, parked=True), "b": CheckProgress(failures=3)}
+    assert select_target(evaluation, progress) == "b"
+    progress["b"] = CheckProgress(failures=8, parked=True)
+    assert select_target(evaluation, progress) is None
+    progress["a"] = CheckProgress(failures=8, parked=True, retry_pending=True)
+    assert select_target(evaluation, progress) == "a"
+
+
+def test_select_target_ignores_progress_of_passed_checks():
+    assert select_target(ev("a"), {"a": CheckProgress(failures=1)}) is None
+
+
+# ---- 打開レベル(6 章) --------------------------------------------------------
+
+STOP = EscalationConfig(mode="stop")
+CLAUDE = EscalationConfig(mode="claude", max_calls=2)
+OFF = EscalationConfig(mode="off")
+
+
+@pytest.mark.parametrize(
+    ("progress", "escalation", "calls", "action"),
+    [
+        (CheckProgress(failures=0), STOP, 0, "implement"),
+        (CheckProgress(failures=1), STOP, 0, "implement"),
+        (CheckProgress(failures=2), STOP, 0, "alternative"),
+        (CheckProgress(failures=3), STOP, 0, "alternative"),
+        (CheckProgress(failures=4), STOP, 0, "decompose"),
+        (CheckProgress(failures=4, decomposed=True), STOP, 0, "alternative"),
+        (CheckProgress(failures=6, decomposed=True), STOP, 0, "escalate"),
+        # 分解を飛ばして閾値を超えた場合(再開時など)は、相談を先に行う
+        (CheckProgress(failures=6), STOP, 0, "escalate"),
+        (CheckProgress(failures=6, escalated=True), STOP, 0, "decompose"),
+        (CheckProgress(failures=7, decomposed=True, escalated=True), STOP, 0, "alternative"),
+        # claude は回数の上限まで。off は相談しない
+        (CheckProgress(failures=6, decomposed=True), CLAUDE, 1, "escalate"),
+        (CheckProgress(failures=6, decomposed=True), CLAUDE, 2, "alternative"),
+        (CheckProgress(failures=6, decomposed=True), OFF, 0, "alternative"),
+        # 保留中の再挑戦
+        (CheckProgress(failures=8, parked=True, retry_pending=True), STOP, 0, "retry_parked"),
+    ],
+)
+def test_next_action(progress, escalation, calls, action):
+    assert next_action(progress, PLATEAU, escalation, calls) == Action(action)
+
+
+def test_failure_sequence_walks_through_levels():
+    # 同じ項目で失敗し続けたときの一連の流れ: 0 → 1 → 2(分解)→ 3(相談)→ 4(保留)
+    before = ev("ok", failed=("t",))
+    rejected = judge(before, before, [])
+    progress: dict[str, CheckProgress] = {}
+    actions = []
+    for _ in range(20):
+        item = progress.get("t", CheckProgress())
+        if item.parked:
+            break
+        action = next_action(item, PLATEAU, STOP, 0)
+        actions.append(action.value)
+        if action == Action.DECOMPOSE:
+            progress = mark_decomposed(progress, "t")
+        elif action == Action.ESCALATE:
+            progress = mark_escalated(progress, "t")
+        else:
+            progress = record_attempt(progress, "t", rejected, before, before, PLATEAU)
+    assert actions == [
+        "implement",
+        "implement",
+        "alternative",
+        "alternative",
+        "decompose",
+        "alternative",
+        "alternative",
+        "escalate",
+        "alternative",
+        "alternative",
+    ]
+    assert progress["t"] == CheckProgress(failures=8, decomposed=True, escalated=True, parked=True)
+
+
+# ---- 試行結果の反映 ----------------------------------------------------------
+
+
+def test_record_rejection_counts_and_parks():
+    before = ev(failed=("t",))
+    rejected = judge(before, before, [])
+    progress = {"t": CheckProgress(failures=6, decomposed=True)}
+    progress = record_attempt(progress, "t", rejected, before, before, PLATEAU)
+    assert progress["t"] == CheckProgress(failures=7, decomposed=True)
+    progress = record_attempt(progress, "t", rejected, before, before, PLATEAU)
+    assert progress["t"].parked is True
+
+
+def test_record_acceptance_resets_and_gives_parked_retry():
+    before = ev("ok", failed=("t", "u", "p"))
+    after = ev("ok", "t", "u", failed=("p",))
+    accepted = judge(before, after, [])
+    progress = {
+        "t": CheckProgress(failures=3, decomposed=True),
+        "u": CheckProgress(failures=1),  # 対象ではないが、ついでに合格した
+        "p": CheckProgress(failures=8, parked=True),
+    }
+    original = dict(progress)
+    progress = record_attempt(progress, "t", accepted, before, after, PLATEAU)
+    assert progress == {"p": CheckProgress(failures=8, parked=True, retry_pending=True)}
+    assert original["t"].failures == 3  # 引数は変更しない
+
+
+def test_record_accepted_target_still_failing_is_reset():
+    # 対象項目は通らなかったが、他の項目が通って採用された場合も、対象の進み具合は初期化する
+    before = ev(failed=("t", "u"))
+    after = ev("u", failed=("t",))
+    progress = record_attempt(
+        {"t": CheckProgress(failures=5)}, "t", judge(before, after, []), before, after, PLATEAU
+    )
+    assert "t" not in progress
+
+
+def test_record_failed_retry_returns_to_parked():
+    before = ev(failed=("p",))
+    rejected = judge(before, before, [])
+    progress = {"p": CheckProgress(failures=8, parked=True, retry_pending=True)}
+    progress = record_attempt(progress, "p", rejected, before, before, PLATEAU)
+    assert progress["p"] == CheckProgress(failures=9, parked=True, retry_pending=False)
+    assert select_target(before, progress) is None
+
+
+# ---- 停止条件 ----------------------------------------------------------------
+
+
+def stop(evaluation=None, progress=None, **overrides):
+    options = {
+        "iterations": 0,
+        "iterations_since_commit": 0,
+        "elapsed_hours": 0.0,
+        "stop_requested": False,
+        "budget": BudgetConfig(),
+        "plateau": PLATEAU,
+    }
+    options.update(overrides)
+    evaluation = evaluation if evaluation is not None else ev("a", failed=("b",))
+    return stop_reason(evaluation, progress or {}, **options)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({}, None),
+        ({"evaluation": Evaluation(error="x")}, "eval_error"),
+        ({"evaluation": ev("a")}, "complete"),
+        # 完了は停止要求より優先(最後の試行で全合格したら完了として報告する)
+        ({"evaluation": ev("a"), "stop_requested": True}, "complete"),
+        ({"stop_requested": True}, "requested"),
+        ({"iterations": 1000}, None),  # 0 = 無制限
+        ({"iterations": 10, "budget": BudgetConfig(max_iterations=10)}, "max_iterations"),
+        ({"iterations": 9, "budget": BudgetConfig(max_iterations=10)}, None),
+        ({"elapsed_hours": 2.0, "budget": BudgetConfig(max_hours=2)}, "max_hours"),
+        ({"elapsed_hours": 500.0}, None),
+        ({"iterations_since_commit": 20}, "stalled"),
+        ({"iterations_since_commit": 19}, None),
+        ({"progress": {"b": CheckProgress(failures=8, parked=True)}}, "all_parked"),
+        (
+            {"progress": {"b": CheckProgress(failures=8, parked=True, retry_pending=True)}},
+            None,
+        ),
+    ],
+)
+def test_stop_reason(kwargs, reason):
+    result = stop(**kwargs)
+    assert result == (StopReason(reason) if reason else None)

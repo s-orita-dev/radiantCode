@@ -1,0 +1,195 @@
+"""ループの判断ロジック(docs/LOOP_PLAN.md 5.3、6 章)。
+
+採否・対象項目の選択・打開レベル・停止条件を、副作用のない純粋関数として集める。
+状態は引数で受け取り、更新した新しい値を返す(引数は変更しない)。
+"""
+
+from dataclasses import dataclass, replace
+from enum import StrEnum
+
+from radiant.loop.config import BudgetConfig, EscalationConfig, PlateauConfig
+from radiant.loop.evaluate import Evaluation
+
+# 重みの合計は浮動小数で計算するため、丸め誤差による「わずかな上昇」を改善とみなさない
+SCORE_EPSILON = 1e-9
+
+
+@dataclass(frozen=True)
+class CheckProgress:
+    """評価項目ごとの打開の進み具合。項目の改善を含む試行が採用されたら初期状態に戻す。"""
+
+    failures: int = 0  # 対象にした試行が連続で不採用になった回数
+    decomposed: bool = False  # レベル 2(タスク分解)を実施済み
+    escalated: bool = False  # レベル 3(Claude への相談)を実施済み、または不要と判断済み
+    parked: bool = False  # レベル 4(保留)
+    retry_pending: bool = False  # 保留中だが、他の項目の採用により 1 回だけ再挑戦できる
+
+
+class Action(StrEnum):
+    IMPLEMENT = "implement"  # レベル 0: 基本の指示
+    ALTERNATIVE = "alternative"  # レベル 1: 失敗した方法を示し、別の方法を強制
+    DECOMPOSE = "decompose"  # レベル 2: 調査専用の試行でタスクを分解
+    ESCALATE = "escalate"  # レベル 3: escalation.mode に従う
+    RETRY_PARKED = "retry_parked"  # 保留中の項目への再挑戦
+
+
+class Reason(StrEnum):
+    ACCEPTED = "accepted"
+    PROTECTED_PATH = "protected_path"
+    EVAL_ERROR = "eval_error"
+    REGRESSION = "regression"
+    NO_IMPROVEMENT = "no_improvement"
+
+
+@dataclass(frozen=True)
+class Decision:
+    accepted: bool
+    reason: Reason
+    regressions: tuple[str, ...] = ()  # 試行前は合格し、試行後に合格でなくなった項目
+    violations: tuple[str, ...] = ()  # 変更された保護パス
+
+
+def judge(before: Evaluation, after: Evaluation, violations: list[str]) -> Decision:
+    """試行を採用するか判定する(5.3 の 4 条件をすべて満たすときだけ採用)。
+
+    「点数の合計が上がれば良い」にはしない。ある項目を壊して別の 2 項目を通す変更が
+    積み重なると、品質が崩れていくため。試行後に項目そのものが消えた場合も後退とみなす。
+    """
+    if not before.ok:
+        # 試行前に採点できない状態ではループを始めない(stop_reason が eval_error を返す)
+        raise ValueError("試行前の評価が失敗しているため、採否を判定できません")
+    if violations:
+        return Decision(False, Reason.PROTECTED_PATH, violations=tuple(violations))
+    if not after.ok:
+        return Decision(False, Reason.EVAL_ERROR)
+    regressions = tuple(sorted(before.passed_ids - after.passed_ids))
+    if regressions:
+        return Decision(False, Reason.REGRESSION, regressions=regressions)
+    if after.score <= before.score + SCORE_EPSILON:
+        return Decision(False, Reason.NO_IMPROVEMENT)
+    return Decision(True, Reason.ACCEPTED)
+
+
+def _eligible(progress: CheckProgress) -> bool:
+    return not progress.parked or progress.retry_pending
+
+
+def select_target(evaluation: Evaluation, progress: dict[str, CheckProgress]) -> str | None:
+    """次に取り組む項目。不合格かつ保留でない(または再挑戦できる)項目のうち、
+    失敗回数が最も少ないもの。同数なら評価器の出力順。候補がなければ None。"""
+    candidates = [
+        (progress.get(check.id, CheckProgress()).failures, index, check.id)
+        for index, check in enumerate(evaluation.failed)
+        if _eligible(progress.get(check.id, CheckProgress()))
+    ]
+    return min(candidates)[2] if candidates else None
+
+
+def next_action(
+    progress: CheckProgress,
+    plateau: PlateauConfig,
+    escalation: EscalationConfig,
+    escalation_calls: int,
+) -> Action:
+    """対象項目に対して次に行う試行の種類。分解と相談は項目ごとに 1 回だけ行う。"""
+    if progress.retry_pending:
+        return Action.RETRY_PARKED
+    failures = progress.failures
+    if failures >= plateau.escalate_after and not progress.escalated:
+        if escalation_available(escalation, escalation_calls):
+            return Action.ESCALATE
+    if failures >= plateau.decompose_after and not progress.decomposed:
+        return Action.DECOMPOSE
+    if failures >= plateau.retry_with_history:
+        return Action.ALTERNATIVE
+    return Action.IMPLEMENT
+
+
+def escalation_available(escalation: EscalationConfig, calls: int) -> bool:
+    if escalation.mode == "off":
+        return False
+    if escalation.mode == "claude":
+        return calls < escalation.max_calls
+    return True  # stop: 停止して利用者に知らせる。回数の上限はない
+
+
+def record_attempt(
+    progress: dict[str, CheckProgress],
+    target: str,
+    decision: Decision,
+    before: Evaluation,
+    after: Evaluation,
+    plateau: PlateauConfig,
+) -> dict[str, CheckProgress]:
+    """実装の試行(IMPLEMENT / ALTERNATIVE / RETRY_PARKED)の結果を反映する。"""
+    updated = dict(progress)
+    if decision.accepted:
+        # 対象項目と、新たに合格した項目は、問題が変わったので打開の進み具合を初期化する
+        for check_id in {target} | (after.passed_ids - before.passed_ids):
+            updated.pop(check_id, None)
+        # 他の実装が進むと解けることがあるため、保留中の項目に再挑戦の機会を 1 回与える
+        for check_id, item in updated.items():
+            if item.parked:
+                updated[check_id] = replace(item, retry_pending=True)
+        return updated
+    item = updated.get(target, CheckProgress())
+    failures = item.failures + 1
+    if item.retry_pending:
+        # 再挑戦は 1 回だけ。失敗したら保留に戻る
+        updated[target] = replace(item, failures=failures, retry_pending=False)
+    else:
+        updated[target] = replace(item, failures=failures, parked=failures >= plateau.park_after)
+    return updated
+
+
+def mark_decomposed(progress: dict[str, CheckProgress], target: str) -> dict[str, CheckProgress]:
+    """調査専用の試行(DECOMPOSE)を終えた。失敗回数には数えない。"""
+    updated = dict(progress)
+    updated[target] = replace(updated.get(target, CheckProgress()), decomposed=True)
+    return updated
+
+
+def mark_escalated(progress: dict[str, CheckProgress], target: str) -> dict[str, CheckProgress]:
+    """相談(ESCALATE)を終えた。失敗回数には数えない。"""
+    updated = dict(progress)
+    updated[target] = replace(updated.get(target, CheckProgress()), escalated=True)
+    return updated
+
+
+class StopReason(StrEnum):
+    COMPLETE = "complete"  # 全項目合格
+    EVAL_ERROR = "eval_error"  # 現在のコミットを採点できない
+    REQUESTED = "requested"  # radiant loop stop
+    MAX_ITERATIONS = "max_iterations"
+    MAX_HOURS = "max_hours"
+    STALLED = "stalled"  # stall_iterations 回連続でコミットがない
+    ALL_PARKED = "all_parked"  # 不合格の項目がすべて保留
+
+
+def stop_reason(
+    evaluation: Evaluation,
+    progress: dict[str, CheckProgress],
+    *,
+    iterations: int,
+    iterations_since_commit: int,
+    elapsed_hours: float,
+    stop_requested: bool,
+    budget: BudgetConfig,
+    plateau: PlateauConfig,
+) -> StopReason | None:
+    """次の試行の前に呼ぶ。止めるべきなら理由を、続けるなら None を返す。"""
+    if not evaluation.ok:
+        return StopReason.EVAL_ERROR
+    if not evaluation.failed:
+        return StopReason.COMPLETE
+    if stop_requested:
+        return StopReason.REQUESTED
+    if budget.max_iterations and iterations >= budget.max_iterations:
+        return StopReason.MAX_ITERATIONS
+    if budget.max_hours and elapsed_hours >= budget.max_hours:
+        return StopReason.MAX_HOURS
+    if iterations_since_commit >= plateau.stall_iterations:
+        return StopReason.STALLED
+    if select_target(evaluation, progress) is None:
+        return StopReason.ALL_PARKED
+    return None
