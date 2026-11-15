@@ -1,0 +1,13 @@
+{
+  "model":"radiant-local","max_tokens":8192,"stream":true,"cache_prompt":true,
+  "chat_template_kwargs":{"enable_thinking":false},
+  "messages":[
+    {"role":"system","content":"You code."},
+    {"role":"user","content":"Inspect a.py"},
+    {"role":"assistant","content":"Checking","tool_calls":[{"id":"toolu_old","type":"function","function":{"name":"Read","arguments":"{\"file_path\": \"a.py\"}"}}]},
+    {"role":"tool","tool_call_id":"toolu_old","content":"[ERROR] missing"},
+    {"role":"user","content":"Then fix it\n[image omitted]"}
+  ],
+  "tools":[{"type":"function","function":{"name":"Read","description":"Read files","parameters":{"type":"object","properties":{"file_path":{"type":"string"}}}}}],
+  "tool_choice":"required","temperature":0.2,"top_p":0.9,"top_k":40,"stop":["DONE"],"stream_options":{"include_usage":true}
+}

@@ -1,0 +1,53 @@
+[server]
+# llama: radiant が llama-server を起動・停止する。
+# strata: 起動済みの Strata に接続するだけ(README「推論エンジンの切り替え」参照)。
+engine = "llama"
+backend = "vulkan"
+binary_dir = "vendor/llama.cpp"
+model_path = "models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+model_alias = "radiant-local"
+host = "127.0.0.1"
+port = 8080
+# 1スロットあたりの長さ。llama-server には ctx_size * parallel を渡します。
+# 16GB VRAMでは、まず parallel=1, concurrency=1, ctx_size=32768,
+# compact_threshold=20000, n_cpu_moe=20 等から実測で調整してください。
+ctx_size = 65536
+n_gpu_layers = 999
+n_cpu_moe = 0
+parallel = 2
+flash_attn = true
+cache_type = "q8_0"
+extra_args = []
+startup_wait_secs = 300
+
+[proxy]
+host = "127.0.0.1"
+port = 8082
+concurrency = 2
+max_tokens_cap = 8192
+max_body_bytes = 33554432
+ping_secs = 5
+timeout_secs = 3600
+thinking = false
+toolcall_fallback = true
+log_bodies = false
+
+[eocc]
+compact_threshold = 48000
+keep_recent_turns = 4
+summary_max_tokens = 2048
+chars_per_token = 3.0
+token_estimator = "chars"
+ttl_hours = 72
+summary_language = "en"
+
+[guard]
+mode = "on"
+allow_hosts = []
+
+# radiant から起動する Claude Code の権限設定(バックエンドの再起動は不要)。
+# auto はローカルプロキシ経由では安全判定が動かず確認が出続けるため、
+# 確認なしで作業させたい場合は acceptEdits + allowed_tools か bypassPermissions を使います。
+[claude]
+# permission_mode = "acceptEdits"
+allowed_tools = []

@@ -1,0 +1,1 @@
+{"id":"MSG","type":"message","role":"assistant","model":"radiant-local","content":[{"type":"text","text":"I will read it."},{"type":"tool_use","id":"TOOL","name":"Read","input":{"file_path":"a.py"}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":42,"output_tokens":15}}

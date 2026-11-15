@@ -1,0 +1,10 @@
+{
+  "llama_tag": "b8920",
+  "llama_asset": "llama-b8920-bin-win-vulkan-x64.zip",
+  "llama_sha256": "f359dd1504c103a161bdf3552e7754a9d364bf6be1e6a9d7cb9e760e90806ecf",
+  "model_repo": "ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+  "model_revision": "ef85c7f175f00be8af4e1de0c14e59ce7e5d0db3",
+  "model_file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+  "model_size": 17988419552,
+  "model_sha256": "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335"
+}

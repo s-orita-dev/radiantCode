@@ -1,0 +1,12 @@
+{
+  "model": "claude-sonnet", "max_tokens": 9000,
+  "system": [{"type":"text","text":"You code.","cache_control":{"type":"ephemeral"}}],
+  "messages": [
+    {"role":"user","content":"Inspect a.py"},
+    {"role":"assistant","content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"Checking"},{"type":"tool_use","id":"toolu_old","name":"Read","input":{"file_path":"a.py"}}]},
+    {"role":"user","content":[{"type":"text","text":"Then fix it"},{"type":"tool_result","tool_use_id":"toolu_old","content":[{"type":"text","text":"missing"}],"is_error":true},{"type":"image","source":{}}]}
+  ],
+  "tools":[{"name":"Read","description":"Read files","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}}}},{"type":"web_search_20250305","name":"web_search"}],
+  "tool_choice":{"type":"any"}, "temperature":0.2,"top_p":0.9,"top_k":40,
+  "stop_sequences":["DONE"],"stream":true
+}
