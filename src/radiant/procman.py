@@ -151,8 +151,9 @@ def backend_config(config: Config) -> dict:
 
     [claude] は起動する Claude Code にだけ渡す設定なので含めない。権限モードを変えただけで
     「起動中の設定が異なります」となり、バックエンドの再起動を求めないようにするため。
+    [gui] も GUI サーバーだけが使う設定なので、同じ理由で含めない。
     """
-    return config.model_dump(mode="json", exclude={"claude"})
+    return config.model_dump(mode="json", exclude={"claude", "gui"})
 
 
 class ProcessManager:

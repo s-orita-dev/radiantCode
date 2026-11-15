@@ -116,5 +116,9 @@ def test_claude_section_does_not_require_backend_restart(config):
     config.claude.permission_mode = "acceptEdits"
     config.claude.allowed_tools = ["Edit"]
     assert backend_config(config) == before
+    # GUI の設定変更でもバックエンドの再起動を求めない
+    config.gui.port = 9000
+    config.gui.open_browser = False
+    assert backend_config(config) == before
     config.proxy.thinking = True
     assert backend_config(config) != before
