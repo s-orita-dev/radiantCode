@@ -15,7 +15,9 @@ from radiant.config import Section
 CONFIG_NAME = "loop.toml"
 STATE_DIR_NAME = ".loop"
 # 設定に関係なく常に保護するパス。ループ自身の設定・状態・生成物を radiant に書き換えさせない。
-ALWAYS_PROTECTED = (CONFIG_NAME, f"{STATE_DIR_NAME}/**", "PROGRESS.md")
+# .gitignore も含める。radiant が無視対象を増やすと、作ったファイルが差分に現れず保護の検査を
+# すり抜けるうえ、破棄時の git clean(-x なし)でも消えずに次の試行へ持ち越されるため。
+ALWAYS_PROTECTED = (CONFIG_NAME, f"{STATE_DIR_NAME}/**", "PROGRESS.md", ".gitignore")
 
 
 def _check_relative(value: str, label: str) -> str:
@@ -165,7 +167,8 @@ pytest_command = ["uv", "run", "pytest"]   # --junitxml は radiant が付ける
 timeout_secs = 600
 
 [guard]
-# 変更すると試行が失格になるパス(glob)。loop.toml / .loop/** / PROGRESS.md は常に保護される
+# 変更すると試行が失格になるパス(glob)。
+# loop.toml / .loop/** / PROGRESS.md / .gitignore は常に保護される
 protected = ["tests/**", "conftest.py", "pyproject.toml"]
 
 [budget]

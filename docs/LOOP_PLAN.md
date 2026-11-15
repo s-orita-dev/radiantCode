@@ -192,7 +192,8 @@ max_calls = 5                         # 1 回の run で Claude を呼ぶ上限
 ### 5.4 保護パスの検査
 
 - 試行後の `git status --porcelain` と `git diff --name-only` で、変更・追加・削除されたパスを集め、`protected` の glob と照合する。
-- `loop.toml`、`.loop/**`、`PROGRESS.md` は、設定に関係なく常に保護する。
+- `loop.toml`、`.loop/**`、`PROGRESS.md`、`.gitignore`(任意の階層)は、設定に関係なく常に保護する。`.gitignore` を含めるのは、無視対象を増やすと作ったファイルが差分に現れず検査をすり抜け、破棄時の `git clean` でも消えないため。
+- `.loop/` は git の管理外のため、git の差分では改ざんを検出できない。状態ファイルの改ざん検出は L3(state.py)で行う。
 - 該当があれば、点数を計算せずに失格とし、記録には `reason: "protected_path"` と該当パスを残す。
 
 ### 5.5 状態と記録(`.loop/`、git 管理外)
@@ -305,3 +306,12 @@ src/radiant/loop/
 - パス(`goal.spec`、`guard.protected`)は、プロジェクト内の相対パスに限定した(絶対パス、ドライブ指定、`..` はエラー)。
 - `[plateau]` のしきい値は `retry_with_history < decompose_after < escalate_after < park_after` を検証する。
 - `radiant loop init` は `radiant.toml` を読まない(対象プロジェクトで実行するため)。`.gitignore` に `.loop/` がなければ追記し、git リポジトリでない場合は注意を表示する。既存の `loop.toml` は上書きしない。
+
+### L1(2026-11-15)
+- 子プロセスの実行は `loop/process.py` に共通化した(7 章の構成に追加)。制限時間を超えたら psutil でプロセスツリーごと止める。`uv run` などが起動する孫プロセスが残らないようにするため。子の Python は UTF-8 モード(`PYTHONUTF8=1`)で起動する。**独自の評価コマンドは UTF-8 で出力すること。**
+- 同梱 pytest 評価器は `--junitxml` に加えて `--continue-on-collection-errors` を付ける。1 ファイルの収集エラーで全体が中断され、点数が大きく落ちるのを防ぐため。収集エラーのファイルは `::<モジュール名>` の項目として不合格になる。
+- 項目の id は JUnit XML の `classname::name`(例: `tests.test_app::test_param[1]`)。ファイルパスへの変換は、クラスの有無で曖昧になるため行わない。スキップは不合格として扱う(主に importorskip など「実装がまだない」場合のため)。
+- 保護パスの照合は .gitignore に近い規則にした。`/` を含まないパターンは任意の階層に一致し、`dir/**` は dir 自体にも一致する。大文字小文字は区別しない(Windows で書き方を変えてすり抜けられないよう、保護を広げる側に倒す)。
+- 常時保護に `.gitignore` を加えた(5.4)。
+- 変更パスは「base コミットと作業ツリーの差分」と「未追跡ファイル」の和集合。radiant が指示に反してコミットしても検出できる。
+- 既知の限界: `.git/info/exclude` の書き換えや、`.gitignore` 対象のファイル(`.loop/` を含む)の変更は、git の差分では検出できない。radiant を敵対的な相手とは想定せず、`.loop/` の状態ファイルは L3 でハッシュ照合して検出する。
