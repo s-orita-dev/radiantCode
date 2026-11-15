@@ -25,6 +25,7 @@ Usage:
   radiant bench [--output FILE] [--prompt-tokens 20000] [--max-tokens 256]
   radiant compare [--providers radiant,ollama] [--tasks hello,bugfix,long] [--runs 3]
                   [--timeout 1800] [--max-turns 60] [--output DIR]
+  radiant gui [--port PORT] [--no-browser] [--cwd DIR]
 
 設定: 環境変数 > radiant.toml > 既定値。RADIANT_CONFIG で設定ファイルを指定できます。
 """
@@ -145,6 +146,23 @@ def run(args: list[str]) -> int:
         report = compare(config, Options(**vars(options)))
         print(render_markdown(report))
         print(f"結果: {report['output']}")
+        return 0
+    if command == "gui":
+        # GUI サーバーの起動処理は後続の実装で行う
+        parser = argparse.ArgumentParser(prog="radiant gui")
+        parser.add_argument("--port", type=int, default=config.gui.port)
+        parser.add_argument("--no-browser", action="store_true")
+        parser.add_argument("--cwd", type=Path)
+        options = parser.parse_args(args[1:])
+        # 引数のバリデーション
+        if not 1 <= options.port <= 65535:
+            parser.error("--port は 1〜65535 の範囲にしてください")
+        if options.port == config.server.port or options.port == config.proxy.port:
+            parser.error("--port は server.port または proxy.port と同じにできません")
+        if options.cwd and not options.cwd.is_dir():
+            parser.error("--cwd は存在するディレクトリを指定してください")
+        # TODO: GUI サーバーを起動する処理を実装
+        print("GUI サーバーを起動する処理は後続フェーズで実装します")
         return 0
     claude = shutil.which("claude")
     if not claude:

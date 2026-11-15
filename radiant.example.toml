@@ -51,3 +51,7 @@ allow_hosts = []
 [claude]
 # permission_mode = "acceptEdits"
 allowed_tools = []
+
+[gui]
+port = 8090          # 1〜65535。server.port / proxy.port と重複したらエラー
+open_browser = true

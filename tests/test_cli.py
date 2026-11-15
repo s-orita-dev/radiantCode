@@ -39,3 +39,28 @@ def test_stop_uses_state_location_without_validating_current_settings(
     monkeypatch.setattr(cli.ProcessManager, "stop", lambda self: stopped.append(self.state))
     assert cli.run(["stop"]) == 0
     assert stopped == [tmp_path / ".state"]
+
+
+def test_gui_args_validation(tmp_path, monkeypatch):
+    # 無効なポート番号のテスト
+    with pytest.raises(SystemExit):
+        cli.run(["gui", "--port", "0"])
+
+    with pytest.raises(SystemExit):
+        cli.run(["gui", "--port", "65536"])
+
+    # サーバーとポートが同じ場合のテスト
+    monkeypatch.setenv("SERVER_PORT", "8080")
+    monkeypatch.setenv("PROXY_PORT", "8082")
+    with pytest.raises(SystemExit):
+        cli.run(["gui", "--port", "8080"])
+
+    # プロキシとポートが同じ場合のテスト
+    monkeypatch.setenv("SERVER_PORT", "8080")
+    monkeypatch.setenv("PROXY_PORT", "8082")
+    with pytest.raises(SystemExit):
+        cli.run(["gui", "--port", "8082"])
+
+    # 存在しないディレクトリのテスト
+    with pytest.raises(SystemExit):
+        cli.run(["gui", "--cwd", "/non/existent/directory"])

@@ -82,6 +82,11 @@ class ClaudeConfig(Section):
         return self
 
 
+class GuiConfig(Section):
+    port: int = Field(default=8090, ge=1, le=65535)
+    open_browser: bool = True
+
+
 class Config(Section):
     root: Path = Field(default_factory=Path.cwd)
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -89,6 +94,7 @@ class Config(Section):
     eocc: EoccConfig = Field(default_factory=EoccConfig)
     guard: GuardConfig = Field(default_factory=GuardConfig)
     claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
+    gui: GuiConfig = Field(default_factory=GuiConfig)
 
     @model_validator(mode="after")
     def check_limits(self):
@@ -101,6 +107,11 @@ class Config(Section):
         # Strata の公開資料には /apply-template・/tokenize がないため、正確な計数はできない。
         if self.server.engine == "strata" and self.eocc.token_estimator == "server":
             raise ValueError('engine = "strata" では token_estimator = "chars" にしてください')
+        # GUI ポートと他のポートの重複チェック
+        if self.gui.port == self.server.port:
+            raise ValueError("gui.port と server.port は別のポートにしてください")
+        if self.gui.port == self.proxy.port:
+            raise ValueError("gui.port と proxy.port は別のポートにしてください")
         return self
 
     @property
@@ -185,6 +196,7 @@ def load_config(path: Path | str | None = None, env: Mapping[str, str] | None = 
         "eocc": EoccConfig,
         "guard": GuardConfig,
         "claude": ClaudeConfig,
+        "gui": GuiConfig,
     }
     for section, cls in sections.items():
         values = data.setdefault(section, {})
