@@ -13,7 +13,7 @@ from radiant.loop.cli import run_loop_command
 from radiant.loop.config import load_loop_config
 from radiant.loop.loop import Loop, LoopError
 from radiant.loop.policy import StopReason
-from radiant.loop.runner import RadiantRunner
+from radiant.loop.runner import ClaudeRunner, RadiantRunner
 from radiant.loop.state import Store, check_key
 
 FAKE_RADIANT = textwrap.dedent(
@@ -42,7 +42,8 @@ FAKE_RADIANT = textwrap.dedent(
     print(json.dumps({"type": "system", "subtype": "init"}))
     result = step.get("result", f"方法: 手順{n}")
     print(json.dumps({"type": "result", "session_id": f"s{n}", "result": result,
-                      "is_error": False, "num_turns": 3}, ensure_ascii=False))
+                      "is_error": False, "num_turns": step.get("turns", 3)},
+                     ensure_ascii=False))
     """
 )
 
@@ -107,7 +108,13 @@ class Harness:
         self.logs: list[str] = []
         self.radiant_config = tmp_path / "radiant.toml"
 
-    def run(self, steps: list[dict], ensure_backend=lambda: None, **budget) -> StopReason:
+    def run(
+        self,
+        steps: list[dict],
+        ensure_backend=lambda: None,
+        advisor_steps: list[dict] | None = None,
+        **budget,
+    ) -> StopReason:
         self.scenario.write_text(json.dumps(steps, ensure_ascii=False), encoding="utf-8")
         self.scenario.with_suffix(".count").unlink(missing_ok=True)
         config = load_loop_config(self.root)
@@ -117,7 +124,20 @@ class Harness:
             self.radiant_config,
             command=[sys.executable, str(self.tmp / "fake_radiant.py"), str(self.scenario)],
         )
-        return Loop(config, runner, ensure_backend, log=self.logs.append).run()
+        advisor = None
+        if advisor_steps is not None:
+            # 偽の claude も同じ偽の radiant で代用する。記録が混ざらないよう別のディレクトリに置く
+            scenario = self.tmp / "advisor" / "scenario.json"
+            scenario.parent.mkdir(exist_ok=True)
+            scenario.write_text(json.dumps(advisor_steps, ensure_ascii=False), encoding="utf-8")
+            advisor = ClaudeRunner(
+                command=[sys.executable, str(self.tmp / "fake_radiant.py"), str(scenario)]
+            )
+        loop = Loop(config, runner, ensure_backend, log=self.logs.append, advisor=advisor)
+        return loop.run()
+
+    def advisor_prompt(self, n: int) -> str:
+        return (self.tmp / "advisor" / f"prompt{n}.txt").read_text(encoding="utf-8")
 
     def prompt(self, n: int) -> str:
         return (self.tmp / f"prompt{n}.txt").read_text(encoding="utf-8")
@@ -460,6 +480,111 @@ def test_holdout_regression_is_rejected_without_revealing_it(tmp_path):
     assert attempts[1]["holdout"] == "1 / 1"
     assert not (h.root / "src" / "leak.txt").exists()
     assert str(holdout) not in h.prompt(0) + h.prompt(1)
+
+
+def test_scratch_files_outside_implementation_paths_are_removed(tmp_path):
+    # デバッグ用スクリプトにテストの値があっても、実装の外なので決め打ちとみなさない。
+    # 採用時のコミットにも含めない
+    h = Harness(tmp_path, passing=("a", "b"))
+    _protect_cases(h, 'CASES = ["special input value"]\n')
+    _edit_config(h, "[guard]\n", '[guard]\nimplementation_paths = ["src/**"]\n')
+    vcs.git(h.root, "commit", "--quiet", "-am", "impl paths")
+    debug = 'print("special input value")\n'
+    reason = h.run([{"write": {"src/c.txt": "ok", "debug_test.py": debug, "tmp/x.py": debug}}])
+    assert reason == StopReason.COMPLETE
+    assert [a["reason"] for a in h.attempts()] == ["accepted"]
+    assert not (h.root / "debug_test.py").exists()
+    assert "debug_test.py" not in vcs.git(h.root, "ls-files")
+    assert "src/**" in h.prompt(0)
+    assert any("debug_test.py" in line for line in h.logs)
+
+
+def test_hardcode_inside_implementation_paths_is_still_rejected(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    _protect_cases(h, 'CASES = ["special input value"]\n')
+    _edit_config(h, "[guard]\n", '[guard]\nimplementation_paths = ["src/**"]\n')
+    vcs.git(h.root, "commit", "--quiet", "-am", "impl paths")
+    hack = 'X = "special input value"\n'
+    h.run([{"write": {"src/c.txt": "ok", "src/impl.py": hack}}], max_iterations=1)
+    assert [a["reason"] for a in h.attempts()] == ["hardcoded"]
+
+
+def test_idle_reply_restarts_in_new_session(tmp_path):
+    # ツールを使わず 1 ターンで終わった応答は、催促ではなく新しい会話で同じ指示からやり直す
+    h = Harness(tmp_path, passing=("a", "b"))
+    reason = h.run(
+        [{"turns": 1, "result": "[NOTE] 履歴を削除しました"}, {"write": {"src/c.txt": "ok"}}]
+    )
+    assert reason == StopReason.COMPLETE
+    attempts = h.attempts()
+    assert [a["reason"] for a in attempts] == ["accepted"]
+    assert attempts[0]["follow_ups"] == ["restart"]
+    assert h.prompt(1) == h.prompt(0)
+
+
+def test_idle_restart_then_nudge(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    reason = h.run([{"turns": 1}, {"result": "方法: 分析だけ"}, {"write": {"src/c.txt": "ok"}}])
+    assert reason == StopReason.COMPLETE
+    assert h.attempts()[0]["follow_ups"] == ["restart", "nudge"]
+    assert "まだファイルを 1 つも変更していません" in h.prompt(2)
+
+
+def test_idle_decompose_is_asked_to_investigate_again(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    plan = "[手順ここから]\n原因の仮説: X\n1. src/c.txt の 1 行目を直す\n[手順ここまで]"
+    h.run(
+        [
+            NG,
+            NG,
+            NG,
+            {"turns": 1, "result": "[手順ここから]\n1. 調べる\n[手順ここまで]"},
+            {"result": plan},
+        ],
+        max_iterations=4,
+    )
+    attempts = h.attempts()
+    assert attempts[3]["action"] == "decompose"
+    assert attempts[3]["follow_ups"] == ["reinvestigate"]
+    assert "まだファイルを 1 つも読んでいません" in h.prompt(4)
+    store = Store(load_loop_config(h.root))
+    assert store.read_note("subtasks", "c") == "原因の仮説: X\n1. src/c.txt の 1 行目を直す"
+
+
+CLAUDE_MODE = '[escalation]\nmode = "claude"\n'
+PLAN = "[手順ここから]\n原因の仮説: X\n1. Y を直す\n[手順ここまで]"
+
+
+def test_consult_claude_writes_hint_and_continues(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"), options=CLAUDE_MODE)
+    hint = "方針の説明\n[ヒントここから]\nZ を使う\n[ヒントここまで]"
+    reason = h.run(
+        [NG, NG, NG, {"result": PLAN}, NG, {"write": {"src/c.txt": "ok"}}],
+        # 相談役が指示に反してファイルを書いても破棄される
+        advisor_steps=[{"result": hint, "write": {"src/c.txt": "claude"}}],
+    )
+    assert reason == StopReason.COMPLETE
+    attempts = h.attempts()
+    assert [a["action"] for a in attempts][-3:] == ["alternative", "escalate", "alternative"]
+    assert attempts[-2]["reason"] == "consulted"
+    assert "Z を使う" in h.prompt(5)  # 相談の後の試行の指示に、ヒントが入る
+    assert "方針の説明" not in h.prompt(5)
+    advisor_prompt = h.advisor_prompt(0)
+    assert "通らない項目: c" in advisor_prompt and "1. Y を直す" in advisor_prompt
+    state = json.loads((h.root / ".loop" / "state.json").read_text(encoding="utf-8"))
+    assert state["escalation_calls"] == 1
+    assert h.text("c") == "ok"
+
+
+def test_consult_without_hint_continues(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"), options=CLAUDE_MODE)
+    reason = h.run(
+        [NG, NG, NG, {"result": PLAN}, NG, {"write": {"src/c.txt": "ok"}}],
+        advisor_steps=[{"result": ""}],
+    )
+    assert reason == StopReason.COMPLETE
+    assert "## 助言" not in h.prompt(5)
+    assert any("ヒントを得られませんでした" in line for line in h.logs)
 
 
 @pytest.mark.parametrize(

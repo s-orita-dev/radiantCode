@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +54,10 @@ def child_environment(radiant_config: Path) -> dict[str, str]:
     return env
 
 
+def _stream_args(max_turns: int) -> list[str]:
+    return ["-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns)]
+
+
 class RadiantRunner:
     def __init__(self, radiant_config: Path, command: list[str] | None = None):
         # command はテストで偽の radiant に差し替える。既定はループと同じ Python の radiant
@@ -63,25 +68,68 @@ class RadiantRunner:
         self, prompt: str, cwd: Path, timeout: float, max_turns: int, resume: str | None = None
     ) -> RunResult:
         """resume を指定すると、そのセッションの続きとして prompt を送る。"""
-        args = ["-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns)]
+        args = _stream_args(max_turns)
         if resume:
             args += ["--resume", resume]
-        result = run_command(
-            [*self.command, *args],
-            cwd,
-            timeout,
-            env=child_environment(self.radiant_config),
-            stdin_text=prompt,  # 指示は標準入力で渡す(長い日本語をコマンドラインに載せない)
+        return _run_stream(
+            [*self.command, *args], cwd, timeout, child_environment(self.radiant_config), prompt
         )
-        event = parse_stream(result.stdout) or {}
-        log = result.stdout
-        if result.stderr.strip():
-            log += "\n" + json.dumps({"type": "stderr", "text": result.stderr[-20000:]})
-        return RunResult(
-            session_id=event.get("session_id"),
-            text=str(event.get("result") or ""),
-            is_error=bool(event.get("is_error", True)) or result.returncode not in (0, None),
-            timed_out=result.timed_out,
-            num_turns=event.get("num_turns"),
-            log=log,
-        )
+
+
+# 相談役の Claude に許すツール。読むだけにして、コードの変更はさせない
+ADVISOR_TOOLS = "Read,Grep,Glob"
+
+
+class ClaudeRunner:
+    """相談(escalation.mode = "claude")で、利用者の通常の Claude Code を呼ぶ。
+
+    推論は利用者の Claude のアカウントで行われ、利用枠を消費する。radiant のプロキシは通さない。
+    """
+
+    def __init__(self, model: str = "", command: list[str] | None = None):
+        if command is None:
+            claude = shutil.which("claude")
+            if not claude:
+                raise RuntimeError("Claude Code がありません。公式インストーラーで導入してください")
+            command = [claude]
+        self.command = command
+        self.model = model
+
+    def run(self, prompt: str, cwd: Path, timeout: float, max_turns: int) -> RunResult:
+        args = [
+            *_stream_args(max_turns),
+            "--tools",
+            ADVISOR_TOOLS,
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+        ]
+        if self.model:
+            args += ["--model", self.model]
+        # 親セッションの CLAUDE* を引き継がない点は radiant と同じ。RADIANT_CONFIG は不要
+        env = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE")}
+        return _run_stream([*self.command, *args], cwd, timeout, env, prompt)
+
+
+def _run_stream(
+    command: list[str], cwd: Path, timeout: float, env: dict[str, str], prompt: str
+) -> RunResult:
+    result = run_command(
+        command,
+        cwd,
+        timeout,
+        env=env,
+        stdin_text=prompt,  # 指示は標準入力で渡す(長い日本語をコマンドラインに載せない)
+    )
+    event = parse_stream(result.stdout) or {}
+    log = result.stdout
+    if result.stderr.strip():
+        log += "\n" + json.dumps({"type": "stderr", "text": result.stderr[-20000:]})
+    return RunResult(
+        session_id=event.get("session_id"),
+        text=str(event.get("result") or ""),
+        is_error=bool(event.get("is_error", True)) or result.returncode not in (0, None),
+        timed_out=result.timed_out,
+        num_turns=event.get("num_turns"),
+        log=log,
+    )

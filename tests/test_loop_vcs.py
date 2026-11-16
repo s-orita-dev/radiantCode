@@ -59,6 +59,17 @@ def test_changed_paths_include_all_kinds(repo):
     ]
 
 
+def test_added_paths_lists_only_new_files(repo):
+    base = vcs.head(repo)
+    vcs.create_branch(repo, "loop/a")
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")  # 変更(対象外)
+    (repo / "debug.py").write_text("", encoding="utf-8")  # 未追跡
+    (repo / "src" / "new.py").write_text("", encoding="utf-8")
+    vcs.git(repo, "add", "src/new.py")
+    vcs.git(repo, "commit", "--quiet", "-m", "radiant が勝手にコミット")
+    assert vcs.added_paths(repo, base) == ["debug.py", "src/new.py"]
+
+
 def test_changed_paths_detect_commits_and_renames(repo):
     # radiant が指示に反してコミットしても、base との差分として検出する
     base = vcs.head(repo)

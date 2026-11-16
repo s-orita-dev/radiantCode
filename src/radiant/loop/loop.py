@@ -16,7 +16,7 @@ from radiant.loop import literals, policy, prompts, vcs
 from radiant.loop.config import LoopConfig
 from radiant.loop.evaluate import Evaluation, run_evaluation, run_holdout
 from radiant.loop.policy import Action, Decision, Reason, StopReason
-from radiant.loop.runner import RadiantRunner, RunResult
+from radiant.loop.runner import ClaudeRunner, RadiantRunner, RunResult
 from radiant.loop.state import (
     ESCALATION_FILE,
     HINTS_DIR,
@@ -31,6 +31,22 @@ from radiant.loop.state import (
 
 logger = logging.getLogger(__name__)
 BACKEND_RETRIES = 3
+
+# 同じ試行の中での再実行の種類と、そのときのログ(記録の follow_ups にも種類を残す)
+FOLLOW_UP_MESSAGES = {
+    "restart": "作業せずに応答が終わったため、新しい会話でやり直します",
+    "nudge": "ファイルの変更がないため、同じ会話で催促します",
+    "reinvestigate": "ファイルを読まずに手順を書いたため、同じ会話で調べ直させます",
+}
+
+
+# 採否の判定をしない試行(調査・相談)の、記録上の理由
+NO_DECISION_REASONS = {Action.DECOMPOSE: "decomposed", Action.ESCALATE: "consulted"}
+
+
+def _idle(result: RunResult) -> bool:
+    """ツールを 1 つも使わずに(1 ターンで)応答が終わったか。"""
+    return not result.timed_out and result.num_turns is not None and result.num_turns <= 1
 
 
 class LoopError(RuntimeError):
@@ -64,10 +80,13 @@ class Loop:
         ensure_backend: Callable[[], None],
         log: Callable[[str], None] = print,
         clock: Callable[[], float] = time.monotonic,
+        advisor: ClaudeRunner | None = None,
     ):
         self.config = config
         self.root = config.root
         self.runner = runner
+        # 相談役の Claude(escalation.mode = "claude")。None なら相談は stop と同じ扱い
+        self.advisor = advisor
         self.ensure_backend = ensure_backend
         self.log = log
         self.clock = clock
@@ -75,6 +94,9 @@ class Loop:
         # 非公開の評価の現在の結果。未設定なら None。採用のたびに更新する
         self.holdout: Evaluation | None = None
         self._last_holdout: Evaluation | None = None  # 直前の試行の非公開評価(記録用)
+        # 直前の試行の radiant の出力と、同じ試行の中で行った再実行の種類(記録用)
+        self._logs: list[str] = []
+        self._follow_ups: list[str] = []
 
     # ---- 開始と再開 ----
 
@@ -119,26 +141,61 @@ class Loop:
     def _run_radiant(self, state: LoopState, prompt: str) -> RunResult:
         budget = self.config.budget
         result = self.runner.run(prompt, self.root, budget.iteration_timeout_secs, budget.max_turns)
+        self._logs = [result.log]
+        self._follow_ups = []
         self.store.write_log(state.iteration, result.log)
         return result
 
-    def _nudge(self, state: LoopState, first: RunResult, started: float) -> RunResult:
-        """ファイルを変更せずに終わった試行を、同じ会話で 1 回だけ催促する。
+    def _follow_up(
+        self,
+        state: LoopState,
+        first: RunResult,
+        started: float,
+        prompt: str,
+        kind: str,
+        fresh: bool = False,
+    ) -> RunResult:
+        """同じ試行の中で radiant をもう一度実行する(催促・やり直し・調べ直し)。
 
-        L5 の実地試験で、原因の分析だけを書いて 1 ターンで終わる試行が全体の 4 割あった。
-        別の試行として数え直すより、分析を引き継いだまま実装させるほうが安い。
+        fresh なら新しい会話で、そうでなければ first の会話を引き継いで実行する。
         制限時間は最初の実行と合わせて iteration_timeout_secs に収める。
         """
         budget = self.config.budget
         remaining = budget.iteration_timeout_secs - (self.clock() - started)
-        if not first.session_id or first.timed_out or remaining <= 0:
+        if first.timed_out or remaining <= 0 or (not fresh and not first.session_id):
             return first
-        self.log("  ファイルの変更がないため、同じ会話で催促します")
-        second = self.runner.run(
-            prompts.NUDGE_PROMPT, self.root, remaining, budget.max_turns, resume=first.session_id
-        )
-        self.store.write_log(state.iteration, first.log + "\n" + second.log)
+        self.log(f"  {FOLLOW_UP_MESSAGES[kind]}")
+        resume = None if fresh else first.session_id
+        second = self.runner.run(prompt, self.root, remaining, budget.max_turns, resume=resume)
+        self._logs.append(second.log)
+        self._follow_ups.append(kind)
+        self.store.write_log(state.iteration, "\n".join(self._logs))
         return second
+
+    def _settle(self, base: str):
+        """radiant の実行後の作業ツリーを、判定できる状態にそろえる。"""
+        vcs.ensure_loop_branch(self.root)  # radiant がブランチを切り替えたら VcsError で止める
+        vcs.uncommit(self.root, base)
+        self._remove_scratch(base)
+
+    def _remove_scratch(self, base: str):
+        """実装のパスの外に新しく作られたファイル(デバッグ用スクリプトなど)を捨てる。
+
+        L5 第 3 回で、radiant がプロジェクトの直下に作ったデバッグ用スクリプトにテストの値が
+        書かれており、決め打ちとして 3 試行が不採用になった。実装と無関係なファイルは
+        評価にも採用にも含めない。保護パスのファイルは保護違反として判定するため残す。
+        """
+        implementation = self.config.guard.implementation_paths
+        if not implementation:
+            return
+        added = vcs.added_paths(self.root, base)
+        keep = set(vcs.matching_paths(added, implementation))
+        keep |= set(vcs.protected_violations(added, self.config.guard.all_protected))
+        scratch = [path for path in added if path not in keep]
+        for path in scratch:
+            (self.root / path).unlink(missing_ok=True)
+        if scratch:
+            self.log(f"  実装のパスの外に作られたファイルを破棄しました: {', '.join(scratch)}")
 
     def _implement(
         self, state: LoopState, before: Evaluation, target: str, action: Action
@@ -157,12 +214,16 @@ class Loop:
         snapshot = self.store.snapshot()
         started = self.clock()
         result = self._run_radiant(state, prompt)
-        vcs.ensure_loop_branch(self.root)  # radiant がブランチを切り替えたら VcsError で止める
-        vcs.uncommit(self.root, base)
-        if not result.timed_out and not vcs.changed_paths(self.root, base):
-            result = self._nudge(state, result, started)
-            vcs.ensure_loop_branch(self.root)
-            vcs.uncommit(self.root, base)
+        self._settle(base)
+        if self._unchanged(result, base) and _idle(result):
+            # 作業せずに 1 ターンで終わった応答(偽の注記など)は、会話を引き継いでも
+            # 立ち直らなかった(L5 第 3 回)。新しい会話で同じ指示からやり直す
+            result = self._follow_up(state, result, started, prompt, "restart", fresh=True)
+            self._settle(base)
+        if self._unchanged(result, base):
+            # 分析だけで終わった試行は、分析を引き継いだまま実装させるほうが安い
+            result = self._follow_up(state, result, started, prompts.NUDGE_PROMPT, "nudge")
+            self._settle(base)
 
         tampered = self.store.tampered(snapshot)
         if tampered:
@@ -201,12 +262,16 @@ class Loop:
             vcs.discard(self.root, base)
         return after, decision, result
 
+    def _unchanged(self, result: RunResult, base: str) -> bool:
+        return not result.timed_out and not vcs.changed_paths(self.root, base)
+
     def _hardcoded(self, base: str, changed: list[str]) -> list[str]:
-        if not self.config.guard.forbid_test_literals:
+        guard = self.config.guard
+        if not guard.forbid_test_literals:
             return []
-        found = literals.hardcoded_literals(
-            self.root, base, changed, self.config.guard.all_protected
-        )
+        if guard.implementation_paths:
+            changed = vcs.matching_paths(changed, guard.implementation_paths)
+        found = literals.hardcoded_literals(self.root, base, changed, guard.all_protected)
         # 指示や記録が長くなりすぎないよう、表示は短く切る
         return [value if len(value) <= 80 else value[:77] + "..." for value in found]
 
@@ -217,7 +282,14 @@ class Loop:
         )
         base = vcs.head(self.root)
         snapshot = self.store.snapshot()
+        started = self.clock()
         result = self._run_radiant(state, prompt)
+        if _idle(result):
+            # L5 第 3 回で、分解の試行が 2 回ともファイルを読まずに 1 ターンで終わり、
+            # 指示の文面をなぞっただけの手順になった。同じ会話で 1 回だけ調べ直させる
+            result = self._follow_up(
+                state, result, started, prompts.DECOMPOSE_NUDGE_PROMPT, "reinvestigate"
+            )
         vcs.ensure_loop_branch(self.root)
         # 調査専用の試行なので、ファイルの変更はすべて捨て、応答の手順だけを残す
         self.store.restore(snapshot)
@@ -285,8 +357,17 @@ class Loop:
             action = policy.next_action(
                 item, self.config.plateau, self.config.escalation, state.escalation_calls
             )
+            if action == Action.ESCALATE and self._consults():
+                state.iteration += 1
+                run_iterations += 1
+                self.log(f"試行 {state.iteration}: {target}(相談)")
+                result = self._consult(state, evaluation, target)
+                state.escalation_calls += 1
+                state.iterations_since_commit += 1
+                state.set_progress(policy.mark_escalated(progress, target))
+                self._record(state, target, action, result, None, evaluation, evaluation)
+                continue
             if action == Action.ESCALATE:
-                # escalation.mode = "claude" は L4 で実装する。それまでは stop と同じ扱い
                 self._escalate(state, evaluation, target)
                 state.set_progress(policy.mark_escalated(progress, target))
                 return StopReason.ESCALATED
@@ -362,6 +443,47 @@ class Loop:
                 logger.exception("バックエンドの起動に失敗しました")
         return False
 
+    def _consults(self) -> bool:
+        return self.config.escalation.mode == "claude" and self.advisor is not None
+
+    def _consult(self, state: LoopState, evaluation: Evaluation, target: str) -> RunResult:
+        """レベル 3(mode = "claude"): 相談役の Claude にヒントを書かせ、hints/ に保存する。
+
+        Claude には読むためのツールしか渡さないが、念のため状態ファイルと作業ツリーは元に戻す。
+        ヒントは以後のこの項目への指示の「助言」に入り、項目が合格すると消える。
+        """
+        assert self.advisor is not None
+        check = next(c for c in evaluation.checks if c.id == target)
+        prompt = prompts.consult_prompt(
+            self.config,
+            evaluation,
+            check,
+            state.approaches.get(target, []),
+            self.store.read_note(SUBTASKS_DIR, target),
+        )
+        base = vcs.head(self.root)
+        snapshot = self.store.snapshot()
+        budget = self.config.budget
+        result = self.advisor.run(
+            prompt, self.root, budget.iteration_timeout_secs, budget.max_turns
+        )
+        self._logs = [result.log]
+        self._follow_ups = []
+        self.store.write_log(state.iteration, result.log)
+        vcs.ensure_loop_branch(self.root)
+        self.store.restore(snapshot)
+        vcs.discard(self.root, base)
+        hint = (
+            prompts.extract_hint(result.text) if not (result.is_error or result.timed_out) else ""
+        )
+        if not hint:
+            self.log("  相談からヒントを得られませんでした。そのまま続けます")
+            return result
+        existing = self.store.read_note(HINTS_DIR, target).strip()
+        self.store.write_note(HINTS_DIR, target, f"{existing}\n\n{hint}" if existing else hint)
+        self.log(f"  相談のヒントを保存しました({len(hint)} 文字)")
+        return result
+
     def _escalate(self, state: LoopState, evaluation: Evaluation, target: str):
         check = next(c for c in evaluation.checks if c.id == target)
         hint_path = f".loop/{HINTS_DIR}/{check_key(target)}.md"
@@ -396,7 +518,7 @@ class Loop:
             "action": action.value,
             "approach": result.approach,
             "accepted": decision.accepted if decision else None,
-            "reason": decision.reason.value if decision else "decomposed",
+            "reason": decision.reason.value if decision else NO_DECISION_REASONS[action],
             "violations": list(decision.violations) if decision else [],
             "regressions": list(decision.regressions) if decision else [],
             "score_before": before.score,
@@ -407,6 +529,7 @@ class Loop:
             "radiant_error": result.is_error,
             "timed_out": result.timed_out,
             "holdout": self._holdout_score(self._last_holdout),
+            "follow_ups": list(self._follow_ups),
         }
         self.store.append_attempt(record)
         verdict = "採用" if decision and decision.accepted else (record["reason"])

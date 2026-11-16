@@ -23,6 +23,8 @@ class CheckProgress:
     escalated: bool = False  # レベル 3(Claude への相談)を実施済み、または不要と判断済み
     parked: bool = False  # レベル 4(保留)
     retry_pending: bool = False  # 保留中だが、他の項目の採用により 1 回だけ再挑戦できる
+    accepts_since_parked: int = 0  # 保留中(または前回の再挑戦以降)に他の項目が採用された回数
+    parked_retries: int = 0  # 保留後に再挑戦の機会を与えた回数
 
 
 class Action(StrEnum):
@@ -160,19 +162,34 @@ def record_attempt(
         # 対象項目と、新たに合格した項目は、問題が変わったので打開の進み具合を初期化する
         for check_id in {target} | (after.passed_ids - before.passed_ids):
             updated.pop(check_id, None)
-        # 他の実装が進むと解けることがあるため、保留中の項目に再挑戦の機会を 1 回与える
+        # 他の実装が進むと解けることがあるため、保留中の項目に再挑戦の機会を与える。
+        # ただし採用のたびに与えると、L5 第 4 回のように同じ失敗を繰り返して時間を使うので、
+        # retry_parked_every 回の採用ごとに 1 回、合計 retry_parked_max 回までにする
         for check_id, item in updated.items():
-            if item.parked:
-                updated[check_id] = replace(item, retry_pending=True)
+            if item.parked and not item.retry_pending:
+                updated[check_id] = _count_parked_accept(item, plateau)
         return updated
     item = updated.get(target, CheckProgress())
-    failures = item.failures + 1
+    step = plateau.timeout_failures if decision.reason == Reason.TIMEOUT else 1
+    failures = item.failures + step
     if item.retry_pending:
         # 再挑戦は 1 回だけ。失敗したら保留に戻る
         updated[target] = replace(item, failures=failures, retry_pending=False)
     else:
         updated[target] = replace(item, failures=failures, parked=failures >= plateau.park_after)
     return updated
+
+
+def _count_parked_accept(item: CheckProgress, plateau: PlateauConfig) -> CheckProgress:
+    accepts = item.accepts_since_parked + 1
+    if accepts >= plateau.retry_parked_every and item.parked_retries < plateau.retry_parked_max:
+        return replace(
+            item,
+            retry_pending=True,
+            accepts_since_parked=0,
+            parked_retries=item.parked_retries + 1,
+        )
+    return replace(item, accepts_since_parked=accepts)
 
 
 def mark_decomposed(progress: dict[str, CheckProgress], target: str) -> dict[str, CheckProgress]:

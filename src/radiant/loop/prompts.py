@@ -80,7 +80,7 @@ def _last_regression(approaches: list[Approach]) -> list[str]:
 
 def _rules(config: LoopConfig) -> list[str]:
     protected = ", ".join(config.guard.all_protected)
-    return [
+    lines = [
         "",
         "## ルール",
         "",
@@ -88,11 +88,20 @@ def _rules(config: LoopConfig) -> list[str]:
         "- テストの入力や期待値を条件分岐などでそのまま実装に書く(決め打ちする)ことは"
         "禁止です。検出すると試行はすべて破棄されます。仕様に沿って一般的に動く実装にしてください。",
         f"- 次のパスは変更禁止です。変更すると試行はすべて破棄されます: {protected}",
+        "- 確認やデバッグのために作ったファイルは、作業の最後に削除してください。",
         "- git commit / push / ブランチの切り替えはしないでください。",
         "- radiant stop など、推論バックエンドを止める操作はしないでください。",
         f"- 作業の最後に `{_eval_command(config)}` を実行して、結果を確認してください。",
         "- 最後の応答の 1 行目に「方法: <今回とった方法を 1 文で>」と書いてください。",
     ]
+    implementation = config.guard.implementation_paths
+    if implementation:
+        lines.insert(
+            -1,
+            f"- 実装は次のパスに書いてください: {', '.join(implementation)}。"
+            "それ以外に新しく作ったファイルは、評価の前に破棄されます。",
+        )
+    return lines
 
 
 def implement_prompt(
@@ -149,7 +158,8 @@ def decompose_prompt(
         "## してほしいこと",
         "",
         "1. 仕様書、テスト、関連するコードを読み、失敗の原因の仮説を立てる",
-        "2. 項目を通すための、小さく確認しやすい手順を 3〜5 個に分ける",
+        "2. 項目を通すための、小さく確認しやすい手順を 3〜5 個に分ける"
+        "(各手順に、根拠になったファイルと行を書く)",
         "3. 最後の応答に、次の形式で書く",
         "",
         PLAN_BEGIN,
@@ -201,9 +211,72 @@ def escalation_report(
     return "\n".join(lines) + "\n"
 
 
+HINT_BEGIN = "[ヒントここから]"
+HINT_END = "[ヒントここまで]"
+
+
+def consult_prompt(
+    config: LoopConfig,
+    evaluation: Evaluation,
+    target: Check,
+    approaches: list[Approach],
+    subtasks: str,
+) -> str:
+    """レベル 3(escalation.mode = "claude")で、相談役の Claude に渡す指示。"""
+    lines = [
+        "あなたは、ローカルの小型モデル(以下 radiant)が自律ループで実装している"
+        "アプリの助言役です。",
+        "radiant は評価項目を 1 つずつ通す試行を繰り返していますが、次の項目が打開策を試しても"
+        "通りません。仕様書、テスト、現在のコードを読み、radiant が次の試行で使えるヒントを"
+        "書いてください。",
+        "",
+        f"- 仕様書: {config.goal.spec}",
+        f"- 現在の点数: {evaluation.score:g} / {evaluation.max_score:g}",
+        f"- 評価コマンド: `{_eval_command(config)}`",
+        "",
+        f"## 通らない項目: {target.id}",
+        "",
+        "```",
+        target.message or "(メッセージなし)",
+        "```",
+    ]
+    lines += _approaches(approaches)
+    if subtasks:
+        lines += ["", "## radiant が調査で作った手順", "", subtasks.strip()]
+    lines += [
+        "",
+        "## ヒントの書き方",
+        "",
+        "- ファイルは変更しないでください(読むためのツールしか使えません)。",
+        "- radiant は小さなモデルです。これまでの失敗から、何を見落としているかを特定し、"
+        "実装の方針を具体的に書いてください(どの関数のどの処理をどう変えるか)。",
+        "- すでに合格している項目を壊さない方法にしてください。",
+        "- テストの入力や期待値をそのまま条件分岐に書く方法(決め打ち)は勧めないでください。",
+        "- コード全体は書かず、10 行以内にまとめてください。",
+        f"- 最後の応答に、ヒントを {HINT_BEGIN} と {HINT_END} で囲んで書いてください。",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def extract_hint(text: str) -> str:
+    """相談の応答からヒントの部分を取り出す。目印がなければ応答全体を使う。"""
+    start = text.find(HINT_BEGIN)
+    end = text.find(HINT_END, start + 1) if start >= 0 else -1
+    if start >= 0 and end > start:
+        return text[start + len(HINT_BEGIN) : end].strip()
+    return text.strip()
+
+
 # ファイルを 1 つも変更せずに応答を終えた試行に、同じ会話で送る催促
 NUDGE_PROMPT = (
     "まだファイルを 1 つも変更していません。分析だけで終わらせず、"
     "実際にコードを変更して項目を通してください。"
     "最後の応答の 1 行目には「方法: <今回とった方法を 1 文で>」と書いてください。\n"
+)
+
+# ファイルを読まずに手順を書いた分解の試行に、同じ会話で送る調べ直しの依頼
+DECOMPOSE_NUDGE_PROMPT = (
+    "まだファイルを 1 つも読んでいません。仕様書、テスト、関連するコードを実際に読んでから、"
+    f"原因の仮説と手順を {PLAN_BEGIN} 〜 {PLAN_END} の形式で書き直してください。"
+    "各手順には、根拠になったファイルと行を書いてください。\n"
 )

@@ -61,7 +61,7 @@ def _run(config, options) -> int:
     from radiant.config import load_config, resolve_config_path
     from radiant.loop.loop import Loop
     from radiant.loop.policy import StopReason
-    from radiant.loop.runner import RadiantRunner
+    from radiant.loop.runner import ClaudeRunner, RadiantRunner
     from radiant.procman import ProcessManager
 
     budget = config.budget.model_copy(
@@ -77,7 +77,11 @@ def _run(config, options) -> int:
     config = config.model_copy(update={"budget": budget})
     radiant_config = load_config()
     manager = ProcessManager(radiant_config)
-    loop = Loop(config, RadiantRunner(resolve_config_path()), manager.start)
+    advisor = None
+    if config.escalation.mode == "claude":
+        # 利用者の Claude の利用枠を使う。起動前に claude が見つからなければここで止める
+        advisor = ClaudeRunner(model=config.escalation.model)
+    loop = Loop(config, RadiantRunner(resolve_config_path()), manager.start, advisor=advisor)
     reason = loop.run()
     # 目標を達成した、または利用者の指定で止まった場合は正常終了とする
     normal = {

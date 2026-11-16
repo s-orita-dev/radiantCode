@@ -58,6 +58,7 @@ def test_always_protected_paths_are_added(tmp_path):
         ('[goal]\nspec = "C:/abs.md"\n', "相対パス"),
         ('[guard]\nprotected = ["/etc/**"]\n', "相対パス"),
         ('[guard]\nprotected = [""]\n', "空の値"),
+        ('[guard]\nimplementation_paths = ["../src/**"]\n', "implementation_paths"),
         ("[budget]\nmax_turns = 0\n", "max_turns"),
         ("[budget]\nmax_hours = -1\n", "max_hours"),
         ("[plateau]\ndecompose_after = 2\n", "retry_with_history < decompose_after"),

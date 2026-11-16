@@ -5,6 +5,7 @@ from radiant.loop.evaluate import Check, Evaluation
 from radiant.loop.policy import (
     Action,
     CheckProgress,
+    Decision,
     Reason,
     StopReason,
     judge,
@@ -218,6 +219,26 @@ def test_record_rejection_counts_and_parks():
     assert progress["t"].parked is True
 
 
+def test_record_timeout_counts_as_multiple_failures():
+    before = ev(failed=("t",))
+    timeout = Decision(accepted=False, reason=Reason.TIMEOUT)
+    progress = record_attempt({}, "t", timeout, before, before, PLATEAU)
+    assert progress["t"].failures == 2
+    # 既定の 2 / 4 / 6 / 8 では、時間切れ 1 回でレベル 1(別の方法)に上がる
+    assert next_action(progress["t"], PLATEAU, EscalationConfig(), 0) == Action.ALTERNATIVE
+    single = PlateauConfig(timeout_failures=1)
+    assert record_attempt({}, "t", timeout, before, before, single)["t"].failures == 1
+
+
+def test_record_timeout_on_park_threshold_parks():
+    before = ev(failed=("t",))
+    timeout = Decision(accepted=False, reason=Reason.TIMEOUT)
+    progress = {"t": CheckProgress(failures=7, decomposed=True, escalated=True)}
+    progress = record_attempt(progress, "t", timeout, before, before, PLATEAU)
+    assert progress["t"].failures == 9
+    assert progress["t"].parked is True
+
+
 def test_record_acceptance_resets_and_gives_parked_retry():
     before = ev("ok", failed=("t", "u", "p"))
     after = ev("ok", "t", "u", failed=("p",))
@@ -228,9 +249,29 @@ def test_record_acceptance_resets_and_gives_parked_retry():
         "p": CheckProgress(failures=8, parked=True),
     }
     original = dict(progress)
-    progress = record_attempt(progress, "t", accepted, before, after, PLATEAU)
-    assert progress == {"p": CheckProgress(failures=8, parked=True, retry_pending=True)}
+    every_time = PlateauConfig(retry_parked_every=1)
+    progress = record_attempt(progress, "t", accepted, before, after, every_time)
+    assert progress == {
+        "p": CheckProgress(failures=8, parked=True, retry_pending=True, parked_retries=1)
+    }
     assert original["t"].failures == 3  # 引数は変更しない
+
+
+def test_parked_retry_every_n_accepts_up_to_limit():
+    before = ev(failed=("t", "p"))
+    after = ev("t", failed=("p",))
+    accepted = judge(before, after, [])
+    rejected = judge(before, before, [])
+    plateau = PlateauConfig(retry_parked_every=2, retry_parked_max=1)
+    progress = {"p": CheckProgress(failures=8, parked=True)}
+    progress = record_attempt(progress, "t", accepted, before, after, plateau)
+    assert progress["p"].retry_pending is False and progress["p"].accepts_since_parked == 1
+    progress = record_attempt(progress, "t", accepted, before, after, plateau)
+    assert progress["p"].retry_pending is True
+    progress = record_attempt(progress, "p", rejected, before, before, plateau)  # 再挑戦は失敗
+    for _ in range(4):  # 上限に達したので、何回採用されても再挑戦しない
+        progress = record_attempt(progress, "t", accepted, before, after, plateau)
+        assert progress["p"].retry_pending is False
 
 
 def test_record_accepted_target_still_failing_is_reset():

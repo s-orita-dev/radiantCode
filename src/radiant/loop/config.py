@@ -80,11 +80,17 @@ class LoopGuardConfig(Section):
     # 保護パスの Python ファイルにある文字列リテラルを、実装にそのまま書いた変更を
     # 決め打ちとして採用しない(literals.py)
     forbid_test_literals: bool = True
+    # 実装を書くパス(glob)。空なら制限しない。設定すると、試行で新しく作られたファイルのうち
+    # ここにも保護パスにも一致しないもの(デバッグ用スクリプトなど)を評価の前に捨て、
+    # 決め打ちの検出もここに一致するファイルだけを対象にする
+    implementation_paths: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_paths(self):
         for pattern in self.protected:
             _check_relative(pattern, "guard.protected")
+        for pattern in self.implementation_paths:
+            _check_relative(pattern, "guard.implementation_paths")
         return self
 
     @property
@@ -106,6 +112,12 @@ class PlateauConfig(Section):
     escalate_after: int = Field(default=6, ge=1)
     park_after: int = Field(default=8, ge=1)
     stall_iterations: int = Field(default=20, ge=1)
+    # 保留中の項目に再挑戦させる間隔(他の項目の採用回数)と、再挑戦の回数の上限
+    retry_parked_every: int = Field(default=3, ge=1)
+    retry_parked_max: int = Field(default=2, ge=0)
+    # 時間切れの試行を何回分の失敗として数えるか。時間切れは制限時間をまるごと使い、
+    # 点数も手がかりも残さないので、打開レベルを早く上げる(L5 第 6 回で計約 1 時間を失った)
+    timeout_failures: int = Field(default=2, ge=1)
 
     @model_validator(mode="after")
     def check_order(self):
@@ -129,6 +141,7 @@ class EscalationConfig(Section):
     # 初版の既定は stop。claude は利用者の Claude の利用枠を消費するため、明示的に選ばせる。
     mode: Literal["stop", "claude", "off"] = "stop"
     max_calls: int = Field(default=5, ge=0)
+    model: str = ""  # mode = "claude" で使うモデル。空なら Claude Code の既定
 
 
 class LoopConfig(Section):
@@ -181,6 +194,9 @@ timeout_secs = 600
 protected = ["tests/**", "conftest.py", "pyproject.toml"]
 # 保護パスの .py にある文字列をそのまま実装に書く変更(決め打ち)を採用しない
 forbid_test_literals = true
+# 実装を書くパス(glob)。設定すると、それ以外に新しく作られたファイル(デバッグ用など)は
+# 評価の前に捨てる。空なら制限しない
+# implementation_paths = ["src/**"]
 
 [budget]
 iteration_timeout_secs = 1800         # 1 試行の制限時間
@@ -195,11 +211,15 @@ decompose_after = 4                   # レベル 2: 調査専用の試行でタ
 escalate_after = 6                    # レベル 3: escalation.mode に従う
 park_after = 8                        # レベル 4: 保留して他の項目へ
 stall_iterations = 20                 # 全体でこの回数コミットがなければ停止
+retry_parked_every = 3                # 保留中の項目は、他の項目がこの回数採用されるごとに再挑戦
+retry_parked_max = 2                  # 保留中の項目の再挑戦の回数の上限
+timeout_failures = 2                  # 時間切れの試行を、この回数分の失敗として数える
 
 [escalation]
 # stop: 停止して知らせる / claude: Claude にヒントを書かせる / off
 mode = "stop"
 max_calls = 5                         # 1 回の run で Claude を呼ぶ上限
+model = ""                            # mode = "claude" のモデル。空なら Claude Code の既定
 """
 
 

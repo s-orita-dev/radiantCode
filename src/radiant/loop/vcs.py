@@ -115,10 +115,25 @@ def _glob_regex(pattern: str) -> re.Pattern:
     return re.compile(f"{prefix}{regex}", re.IGNORECASE)
 
 
-def protected_violations(paths: list[str], patterns: list[str]) -> list[str]:
-    """保護パスに一致した変更パスを返す。"""
+def matching_paths(paths: list[str], patterns: list[str]) -> list[str]:
+    """glob のいずれかに一致したパスを返す。"""
     compiled = [_glob_regex(pattern) for pattern in patterns]
     return [path for path in paths if any(regex.fullmatch(path) for regex in compiled)]
+
+
+def protected_violations(paths: list[str], patterns: list[str]) -> list[str]:
+    """保護パスに一致した変更パスを返す。"""
+    return matching_paths(paths, patterns)
+
+
+def added_paths(root: Path, base: str) -> list[str]:
+    """base コミットになく、作業ツリーに新しく作られたファイル(区切りは /)。"""
+    existing = set(_split_z(git(root, "ls-tree", "-r", "--name-only", "-z", base)))
+    return [
+        path
+        for path in changed_paths(root, base)
+        if path not in existing and (root / path).is_file()
+    ]
 
 
 def commit_all(root: Path, message: str) -> str:
