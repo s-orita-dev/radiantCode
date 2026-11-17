@@ -18,7 +18,21 @@ from radiant.loop.policy import (
     stop_reason,
 )
 
-PLATEAU = PlateauConfig()  # 2 / 4 / 6 / 8、停滞 20
+# 段階の間隔を広げた設定で、各レベルへの移り変わりを確かめる
+PLATEAU = PlateauConfig(
+    retry_with_history=2, decompose_after=4, escalate_after=6, park_after=8
+)  # 停滞 20
+
+
+def test_plateau_defaults():
+    plateau = PlateauConfig()
+    assert (
+        plateau.retry_with_history,
+        plateau.decompose_after,
+        plateau.escalate_after,
+        plateau.park_after,
+        plateau.timeout_failures,
+    ) == (1, 2, 3, 8, 2)
 
 
 def ev(*passed: str, failed: tuple[str, ...] = (), weights: dict | None = None) -> Evaluation:
