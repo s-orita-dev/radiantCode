@@ -63,6 +63,8 @@ def test_always_protected_paths_are_added(tmp_path):
         ("[budget]\nmax_hours = -1\n", "max_hours"),
         ("[plateau]\ndecompose_after = 1\n", "retry_with_history < decompose_after"),
         ("[plateau]\npark_after = 3\n", "escalate_after < park_after"),
+        ("[plateau]\nescalate_after = 2\n", "別の値"),
+        ("[plateau]\nescalate_after = 1\n", "retry_with_history < escalate_after"),
         ('[escalation]\nmode = "always"\n', "mode"),
         ("[budget]\nunknown = 1\n", "unknown"),
         ("[unknown]\n", "unknown"),
@@ -72,6 +74,13 @@ def test_invalid_values(tmp_path, text, message):
     write(tmp_path, text)
     with pytest.raises(ValidationError, match=message):
         load_loop_config(tmp_path)
+
+
+def test_escalate_before_decompose_is_allowed(tmp_path):
+    # 相談を分解より先にする設定(提案 27)
+    write(tmp_path, "[plateau]\nescalate_after = 2\ndecompose_after = 3\n")
+    plateau = load_loop_config(tmp_path).plateau
+    assert (plateau.escalate_after, plateau.decompose_after) == (2, 3)
 
 
 def test_missing_config_points_to_init(tmp_path):

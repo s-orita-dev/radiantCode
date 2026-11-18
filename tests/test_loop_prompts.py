@@ -2,7 +2,7 @@ from pathlib import Path
 
 from radiant.loop.config import LoopConfig
 from radiant.loop.evaluate import Check, Evaluation
-from radiant.loop.prompts import consult_prompt
+from radiant.loop.prompts import consult_prompt, decompose_prompt
 
 
 def _consult(previous: str) -> str:
@@ -22,3 +22,12 @@ def test_consult_prompt_includes_previous_hints():
 def test_consult_prompt_without_previous_hints():
     prompt = _consult("  ")
     assert "以前のヒント" not in prompt
+
+
+def test_decompose_prompt_includes_hints_when_consulted_first():
+    config = LoopConfig(root=Path("."))
+    target = Check("t", False, 1, "expected <em>")
+    evaluation = Evaluation(checks=[target])
+    prompt = decompose_prompt(config, evaluation, target, [], "強調はエスケープの後に処理する")
+    assert "## 助言" in prompt and "強調はエスケープの後に処理する" in prompt
+    assert "## 助言" not in decompose_prompt(config, evaluation, target, [])

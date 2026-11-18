@@ -143,9 +143,16 @@ def implement_prompt(
 
 
 def decompose_prompt(
-    config: LoopConfig, evaluation: Evaluation, target: Check, approaches: list[Approach]
+    config: LoopConfig,
+    evaluation: Evaluation,
+    target: Check,
+    approaches: list[Approach],
+    hints: str = "",
 ) -> str:
-    """調査専用の試行(レベル 2)。コードは変更させず、手順だけを応答に書かせる。"""
+    """調査専用の試行(レベル 2)。コードは変更させず、手順だけを応答に書かせる。
+
+    hints は、分解より先に相談した場合のヒント。手順をヒントに沿って組み立てさせる。
+    """
     lines = _common(config, evaluation, target)
     lines += [
         "",
@@ -153,6 +160,15 @@ def decompose_prompt(
         "(この試行で行ったファイルの変更は、すべて破棄されます)",
     ]
     lines += _approaches(approaches)
+    if hints.strip():
+        lines += [
+            "",
+            "## 助言",
+            "",
+            hints.strip(),
+            "",
+            "この助言に沿っても通らなかった原因を調べ、助言を踏まえた手順にしてください。",
+        ]
     lines += [
         "",
         "## してほしいこと",

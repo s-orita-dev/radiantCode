@@ -410,3 +410,17 @@ def test_parked_retry_grant_resets_escalated():
     progress = record_attempt(progress, "t", accepted, before, after, plateau)
     assert progress["p"].retry_pending is True
     assert progress["p"].escalated is False
+
+
+def test_consult_before_decompose():
+    # escalate_after < decompose_after なら、相談が先で、分解はその後(提案 27)
+    plateau = PlateauConfig(retry_with_history=1, escalate_after=2, decompose_after=3)
+    fresh = CheckProgress(failures=2)
+    assert next_action(fresh, plateau, CLAUDE, 0) == Action.ESCALATE
+    consulted = CheckProgress(failures=2, escalated=True)
+    assert next_action(consulted, plateau, CLAUDE, 0) == Action.ALTERNATIVE
+    consulted = CheckProgress(failures=3, escalated=True)
+    assert next_action(consulted, plateau, CLAUDE, 0) == Action.DECOMPOSE
+    # 相談の上限に達していれば、相談を飛ばして別の方法、次に分解へ進む
+    assert next_action(fresh, plateau, CLAUDE, 99) == Action.ALTERNATIVE
+    assert next_action(CheckProgress(failures=3), plateau, CLAUDE, 99) == Action.DECOMPOSE

@@ -280,7 +280,11 @@ class Loop:
     def _decompose(self, state: LoopState, before: Evaluation, target: str) -> RunResult:
         check = next(c for c in before.checks if c.id == target)
         prompt = prompts.decompose_prompt(
-            self.config, before, check, state.approaches.get(target, [])
+            self.config,
+            before,
+            check,
+            state.approaches.get(target, []),
+            self.store.read_note(HINTS_DIR, target),
         )
         base = vcs.head(self.root)
         snapshot = self.store.snapshot()

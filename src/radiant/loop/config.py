@@ -123,18 +123,18 @@ class PlateauConfig(Section):
 
     @model_validator(mode="after")
     def check_order(self):
-        # 打開レベルは 1 → 2 → 3 → 4 の順に上がる前提。順序が崩れると、
+        # 別の方法(レベル 1)が最初で、保留(レベル 4)が最後という前提。崩れると、
         # 例えば分解する前に保留になり、打開策が試されないまま項目が放置される。
-        thresholds = [
-            self.retry_with_history,
-            self.decompose_after,
-            self.escalate_after,
-            self.park_after,
-        ]
-        if any(a >= b for a, b in zip(thresholds, thresholds[1:], strict=False)):
+        # 分解(レベル 2)と相談(レベル 3)は、どちらを先にしてもよい。L5 第 10 回で、
+        # 相談した項目は相談から 0〜1 試行で通り、分解の直後に通った項目は 9 項目中 2 項目だった。
+        # 同じ値は、どちらが先かが分かりにくいため認めない。
+        first, last = self.retry_with_history, self.park_after
+        middle = (self.decompose_after, self.escalate_after)
+        if any(not first < value < last for value in middle) or middle[0] == middle[1]:
             raise ValueError(
-                "plateau は retry_with_history < decompose_after < escalate_after < park_after "
-                "にしてください"
+                "plateau は retry_with_history < decompose_after < park_after、"
+                "retry_with_history < escalate_after < park_after にし、"
+                "decompose_after と escalate_after は別の値にしてください"
             )
         return self
 
@@ -211,10 +211,10 @@ max_iterations = 0                    # 0 = 無制限
 max_hours = 0                         # 0 = 無制限
 
 [plateau]
-# 同じ項目の連続失敗回数で、打開レベルを上げる(この順に大きくすること)
+# 同じ項目の連続失敗回数で、打開レベルを上げる(retry_with_history が最小、park_after が最大)
 retry_with_history = 1                # レベル 1: 失敗した方法を示し、別の方法を強制
 decompose_after = 2                   # レベル 2: 調査専用の試行でタスクを分解
-escalate_after = 3                    # レベル 3: escalation.mode に従う
+escalate_after = 3                    # レベル 3: escalation.mode に従う(分解より小さくしてもよい)
 park_after = 8                        # レベル 4: 保留して他の項目へ
 stall_iterations = 20                 # 全体でこの回数コミットがなければ停止
 retry_parked_every = 3                # 保留中の項目は、他の項目がこの回数採用されるごとに再挑戦
