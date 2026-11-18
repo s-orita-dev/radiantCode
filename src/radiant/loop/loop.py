@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 import psutil
 
 from radiant.loop import literals, policy, prompts, vcs
-from radiant.loop.config import LoopConfig
+from radiant.loop.config import EscalationConfig, LoopConfig
 from radiant.loop.evaluate import Evaluation, run_evaluation, run_holdout
 from radiant.loop.policy import Action, Decision, Reason, StopReason
 from radiant.loop.runner import ClaudeRunner, RadiantRunner, RunResult
@@ -97,6 +97,8 @@ class Loop:
         # 直前の試行の radiant の出力と、同じ試行の中で行った再実行の種類(記録用)
         self._logs: list[str] = []
         self._follow_ups: list[str] = []
+        # 相談が API エラーで失敗した場合、その内容。この run の残りでは相談しない
+        self._advisor_failure: str | None = None
 
     # ---- 開始と再開 ----
 
@@ -354,14 +356,36 @@ class Loop:
             progress = state.get_progress()
             target = policy.select_target(evaluation, progress)
             item = progress.get(target, policy.CheckProgress())
+            # 相談の回数と同じく、経過時間も過去の run の分を含める
+            elapsed_hours = (state.elapsed_secs + self.clock() - started) / 3600
             action = policy.next_action(
-                item, self.config.plateau, self.config.escalation, state.escalation_calls
+                item,
+                self.config.plateau,
+                self._escalation_config(),
+                state.escalation_calls,
+                elapsed_hours,
             )
             if action == Action.ESCALATE and self._consults():
                 state.iteration += 1
                 run_iterations += 1
                 self.log(f"試行 {state.iteration}: {target}(相談)")
                 result = self._consult(state, evaluation, target)
+                if self._advisor_failure is not None:
+                    # 相談が成り立たなかったので、回数に数えず、項目も相談済みにしない
+                    # (L5 第 9 回では利用枠のエラーを相談 1 回と数え、
+                    # 3 項目がヒントなしで保留になった)
+                    state.iterations_since_commit += 1
+                    self._record(
+                        state,
+                        target,
+                        action,
+                        result,
+                        None,
+                        evaluation,
+                        evaluation,
+                        reason="consult_failed",
+                    )
+                    continue
                 state.escalation_calls += 1
                 state.iterations_since_commit += 1
                 state.set_progress(policy.mark_escalated(progress, target))
@@ -446,20 +470,33 @@ class Loop:
     def _consults(self) -> bool:
         return self.config.escalation.mode == "claude" and self.advisor is not None
 
+    def _escalation_config(self) -> EscalationConfig:
+        """打開レベルの判定に使う相談の設定。相談が API エラーで失敗した後は off として扱う。
+
+        mode のままだと、相談できない項目が stop と同じ扱いになり、ループが止まってしまう。
+        off にすれば、分解と別の方法で続けて、やがて保留になる。
+        """
+        if self._advisor_failure is None:
+            return self.config.escalation
+        return self.config.escalation.model_copy(update={"mode": "off"})
+
     def _consult(self, state: LoopState, evaluation: Evaluation, target: str) -> RunResult:
         """レベル 3(mode = "claude"): 相談役の Claude にヒントを書かせ、hints/ に保存する。
 
         Claude には読むためのツールしか渡さないが、念のため状態ファイルと作業ツリーは元に戻す。
         ヒントは以後のこの項目への指示の「助言」に入り、項目が合格すると消える。
+        保留からの再挑戦の前に相談し直す場合は、以前のヒントを渡し、新しいヒントで置き換える。
         """
         assert self.advisor is not None
         check = next(c for c in evaluation.checks if c.id == target)
+        previous = self.store.read_note(HINTS_DIR, target).strip()
         prompt = prompts.consult_prompt(
             self.config,
             evaluation,
             check,
             state.approaches.get(target, []),
             self.store.read_note(SUBTASKS_DIR, target),
+            previous,
         )
         base = vcs.head(self.root)
         snapshot = self.store.snapshot()
@@ -473,14 +510,23 @@ class Loop:
         vcs.ensure_loop_branch(self.root)
         self.store.restore(snapshot)
         vcs.discard(self.root, base)
+        if result.is_error and not result.timed_out:
+            # 利用枠の不足などで、相談役が応答できなかった。再び呼んでも同じ結果になりやすいので、
+            # この run の残りでは相談しない(時間切れは相談が動いた結果なので、ここには含めない)
+            detail = result.api_error or result.text.strip()[:200] or "(詳細なし)"
+            self._advisor_failure = detail
+            self.log(f"  相談が API エラーで失敗しました: {detail}")
+            self.log("  この run の残りでは相談しません(回数には数えません)")
+            return result
         hint = (
             prompts.extract_hint(result.text) if not (result.is_error or result.timed_out) else ""
         )
         if not hint:
             self.log("  相談からヒントを得られませんでした。そのまま続けます")
             return result
-        existing = self.store.read_note(HINTS_DIR, target).strip()
-        self.store.write_note(HINTS_DIR, target, f"{existing}\n\n{hint}" if existing else hint)
+        # 以前のヒントは相談の指示に含めたので、新しいヒントで置き換える
+        # (通らなかったヒントを残すと、radiant が古い方針を混ぜてしまう)
+        self.store.write_note(HINTS_DIR, target, hint)
         self.log(f"  相談のヒントを保存しました({len(hint)} 文字)")
         return result
 
@@ -510,7 +556,11 @@ class Loop:
         decision: Decision | None,
         before: Evaluation,
         after: Evaluation,
+        reason: str | None = None,
     ):
+        """reason は、判定のない試行(分解・相談)の理由を既定から変える場合に指定する。"""
+        if reason is None:
+            reason = decision.reason.value if decision else NO_DECISION_REASONS[action]
         record = {
             "iteration": state.iteration,
             "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -518,7 +568,7 @@ class Loop:
             "action": action.value,
             "approach": result.approach,
             "accepted": decision.accepted if decision else None,
-            "reason": decision.reason.value if decision else NO_DECISION_REASONS[action],
+            "reason": reason,
             "violations": list(decision.violations) if decision else [],
             "regressions": list(decision.regressions) if decision else [],
             "score_before": before.score,

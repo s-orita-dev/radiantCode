@@ -350,3 +350,63 @@ def stop(evaluation=None, progress=None, **overrides):
 def test_stop_reason(kwargs, reason):
     result = stop(**kwargs)
     assert result == (StopReason(reason) if reason else None)
+
+
+# ---- 相談の時間あたりの上限と、再挑戦の前の再相談 -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("calls", "hours", "available"),
+    [
+        (0, 0.0, True),
+        (1, 0.5, True),
+        (2, 0.5, False),  # 最初の 1 時間は 2 回まで
+        (2, 1.0, True),  # 2 時間目に入ると累計 4 回まで
+        (3, 1.9, True),
+        (4, 1.9, False),
+        (4, 5.0, True),  # 使わなかった分は持ち越す(6 時間目は累計 12 回まで)
+        (10, 9.0, False),  # 全体の上限 max_calls は別に効く
+    ],
+)
+def test_escalation_per_hour_limit(calls, hours, available):
+    from radiant.loop.policy import escalation_available
+
+    escalation = EscalationConfig(mode="claude", max_calls=10, max_calls_per_hour=2)
+    assert escalation_available(escalation, calls, hours) is available
+
+
+def test_escalation_per_hour_zero_means_no_rate_limit():
+    from radiant.loop.policy import escalation_available
+
+    escalation = EscalationConfig(mode="claude", max_calls=5)
+    assert escalation_available(escalation, 4, 0.0) is True
+    assert escalation_available(escalation, 5, 100.0) is False
+
+
+def test_retry_parked_consults_again_first_in_claude_mode():
+    pending = CheckProgress(failures=8, decomposed=True, escalated=False, retry_pending=True)
+    assert next_action(pending, PLATEAU, CLAUDE, 0) == Action.ESCALATE
+    consulted = CheckProgress(failures=8, decomposed=True, escalated=True, retry_pending=True)
+    assert next_action(consulted, PLATEAU, CLAUDE, 0) == Action.RETRY_PARKED
+    # 相談の上限に達していれば、そのまま再挑戦する
+    assert next_action(pending, PLATEAU, CLAUDE, 2) == Action.RETRY_PARKED
+    # stop では利用者を待たせないよう、再挑戦の前には相談しない
+    assert next_action(pending, PLATEAU, STOP, 0) == Action.RETRY_PARKED
+    assert next_action(pending, PLATEAU, OFF, 0) == Action.RETRY_PARKED
+
+
+def test_parked_retry_grant_resets_escalated():
+    before = ev("ok", failed=("t", "p"))
+    after = ev("ok", "t", failed=("p",))
+    accepted = judge(before, after, [])
+    plateau = PlateauConfig(
+        retry_with_history=2,
+        decompose_after=4,
+        escalate_after=6,
+        park_after=8,
+        retry_parked_every=1,
+    )
+    progress = {"p": CheckProgress(failures=8, decomposed=True, escalated=True, parked=True)}
+    progress = record_attempt(progress, "t", accepted, before, after, plateau)
+    assert progress["p"].retry_pending is True
+    assert progress["p"].escalated is False

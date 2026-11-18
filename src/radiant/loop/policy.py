@@ -4,6 +4,7 @@
 状態は引数で受け取り、更新した新しい値を返す(引数は変更しない)。
 """
 
+import math
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -125,13 +126,25 @@ def next_action(
     plateau: PlateauConfig,
     escalation: EscalationConfig,
     escalation_calls: int,
+    elapsed_hours: float = 0.0,
 ) -> Action:
-    """対象項目に対して次に行う試行の種類。分解と相談は項目ごとに 1 回だけ行う。"""
+    """対象項目に対して次に行う試行の種類。分解と相談は項目ごとに 1 回だけ行う。
+
+    保留からの再挑戦では、mode = "claude" なら先に相談し直す。保留の間に他の実装が進み、
+    以前のヒントの前提が変わっているため(L5 第 8 回の link_title は、相談済みのまま
+    再挑戦して 2 回とも失敗した)。stop では利用者を待たせないよう、そのまま再挑戦する。
+    """
     if progress.retry_pending:
+        if (
+            escalation.mode == "claude"
+            and not progress.escalated
+            and escalation_available(escalation, escalation_calls, elapsed_hours)
+        ):
+            return Action.ESCALATE
         return Action.RETRY_PARKED
     failures = progress.failures
     if failures >= plateau.escalate_after and not progress.escalated:
-        if escalation_available(escalation, escalation_calls):
+        if escalation_available(escalation, escalation_calls, elapsed_hours):
             return Action.ESCALATE
     if failures >= plateau.decompose_after and not progress.decomposed:
         return Action.DECOMPOSE
@@ -140,11 +153,16 @@ def next_action(
     return Action.IMPLEMENT
 
 
-def escalation_available(escalation: EscalationConfig, calls: int) -> bool:
+def escalation_available(
+    escalation: EscalationConfig, calls: int, elapsed_hours: float = 0.0
+) -> bool:
     if escalation.mode == "off":
         return False
     if escalation.mode == "claude":
-        return calls < escalation.max_calls
+        if calls >= escalation.max_calls:
+            return False
+        per_hour = escalation.max_calls_per_hour
+        return per_hour == 0 or calls < per_hour * (math.floor(elapsed_hours) + 1)
     return True  # stop: 停止して利用者に知らせる。回数の上限はない
 
 
@@ -186,6 +204,7 @@ def _count_parked_accept(item: CheckProgress, plateau: PlateauConfig) -> CheckPr
         return replace(
             item,
             retry_pending=True,
+            escalated=False,  # 再挑戦の前に相談し直せるようにする(next_action)
             accepts_since_parked=0,
             parked_retries=item.parked_retries + 1,
         )

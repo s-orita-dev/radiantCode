@@ -221,8 +221,12 @@ def consult_prompt(
     target: Check,
     approaches: list[Approach],
     subtasks: str,
+    previous_hints: str = "",
 ) -> str:
-    """レベル 3(escalation.mode = "claude")で、相談役の Claude に渡す指示。"""
+    """レベル 3(escalation.mode = "claude")で、相談役の Claude に渡す指示。
+
+    previous_hints は、この項目に以前書いたヒント(保留からの再挑戦の前に相談し直す場合)。
+    """
     lines = [
         "あなたは、ローカルの小型モデル(以下 radiant)が自律ループで実装している"
         "アプリの助言役です。",
@@ -243,6 +247,16 @@ def consult_prompt(
     lines += _approaches(approaches)
     if subtasks:
         lines += ["", "## radiant が調査で作った手順", "", subtasks.strip()]
+    if previous_hints.strip():
+        lines += [
+            "",
+            "## 以前のヒント(これでは通らず、この項目は保留になりました)",
+            "",
+            previous_hints.strip(),
+            "",
+            "保留の間に他の項目の実装が進んでいます。現在のコードを読み直し、"
+            "以前のヒントの前提がまだ正しいかを確かめてから、新しいヒントを書いてください。",
+        ]
     lines += [
         "",
         "## ヒントの書き方",

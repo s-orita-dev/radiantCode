@@ -22,6 +22,8 @@ class RunResult:
     timed_out: bool
     num_turns: int | None
     log: str  # stream-json の全出力(stderr を末尾に付記)
+    # API エラーの種類(credits_required など)。result イベントの api_error_code。なければ空
+    api_error: str = ""
 
     @property
     def approach(self) -> str:
@@ -132,4 +134,5 @@ def _run_stream(
         timed_out=result.timed_out,
         num_turns=event.get("num_turns"),
         log=log,
+        api_error=str(event.get("api_error_code") or event.get("api_error") or ""),
     )

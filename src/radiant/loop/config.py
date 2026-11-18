@@ -143,6 +143,10 @@ class EscalationConfig(Section):
     # 初版の既定は stop。claude は利用者の Claude の利用枠を消費するため、明示的に選ばせる。
     mode: Literal["stop", "claude", "off"] = "stop"
     max_calls: int = Field(default=5, ge=0)
+    # 1 時間あたりの相談の回数(0 = 制限なし)。経過時間 h 時間目(0 始まり)までの累計を
+    # (h + 1) × この値までにする。使わなかった分は持ち越す。長時間の実行で前半に上限を
+    # 使い切らないようにするため(L5 第 8 回では 5 時間目に上限に達し、残りは停滞した)
+    max_calls_per_hour: int = Field(default=0, ge=0)
     model: str = ""  # mode = "claude" で使うモデル。空なら Claude Code の既定
 
 
@@ -221,6 +225,7 @@ timeout_failures = 2                  # 時間切れの試行を、この回数�
 # stop: 停止して知らせる / claude: Claude にヒントを書かせる / off
 mode = "stop"
 max_calls = 5                         # 1 回の run で Claude を呼ぶ上限
+max_calls_per_hour = 0                # 1 時間あたりの相談の回数(0 = 制限なし。未使用分は持ち越す)
 model = ""                            # mode = "claude" のモデル。空なら Claude Code の既定
 """
 

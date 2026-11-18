@@ -41,9 +41,11 @@ FAKE_RADIANT = textwrap.dedent(
         time.sleep(step["sleep"])
     print(json.dumps({"type": "system", "subtype": "init"}))
     result = step.get("result", f"方法: 手順{n}")
-    print(json.dumps({"type": "result", "session_id": f"s{n}", "result": result,
-                      "is_error": False, "num_turns": step.get("turns", 3)},
-                     ensure_ascii=False))
+    event = {"type": "result", "session_id": f"s{n}", "result": result,
+             "is_error": step.get("is_error", False), "num_turns": step.get("turns", 3)}
+    if step.get("api_error_code"):
+        event["api_error_code"] = step["api_error_code"]
+    print(json.dumps(event, ensure_ascii=False))
     """
 )
 
@@ -585,6 +587,43 @@ def test_consult_without_hint_continues(tmp_path):
     assert reason == StopReason.COMPLETE
     assert "## 助言" not in h.prompt(5)
     assert any("ヒントを得られませんでした" in line for line in h.logs)
+
+
+def test_consult_api_error_is_not_counted_and_disables_consults(tmp_path):
+    # 利用枠のエラーなどで相談が失敗したら、回数に数えず、相談済みにもしない。
+    # この run の残りでは相談せず、分解と別の方法で続ける(ループは止めない)
+    h = Harness(tmp_path, passing=("a", "b"), options=CLAUDE_MODE)
+    reason = h.run(
+        [NG, NG, NG, {"result": PLAN}, NG, {"write": {"src/c.txt": "ok"}}],
+        advisor_steps=[
+            {
+                "result": "Fable 5.2 requires usage credits.",
+                "is_error": True,
+                "api_error_code": "credits_required",
+            }
+        ],
+    )
+    assert reason == StopReason.COMPLETE
+    attempts = h.attempts()
+    assert [a["action"] for a in attempts][-3:] == ["alternative", "escalate", "alternative"]
+    assert attempts[-2]["reason"] == "consult_failed"
+    # 失敗 4 回で相談済みでなくても、2 回目の相談はしない
+    assert (h.tmp / "advisor" / "scenario.count").read_text() == "1"
+    assert "## 助言" not in h.prompt(5)
+    state = json.loads((h.root / ".loop" / "state.json").read_text(encoding="utf-8"))
+    assert state["escalation_calls"] == 0
+    assert any("credits_required" in line for line in h.logs)
+
+
+def test_run_result_api_error():
+    from radiant.loop.runner import _run_stream
+
+    script = (
+        "import json; print(json.dumps({'type': 'result', 'is_error': True, "
+        "'result': 'x', 'api_error_code': 'credits_required'}))"
+    )
+    result = _run_stream([sys.executable, "-c", script], Path.cwd(), 30, dict(os.environ), "")
+    assert result.is_error and result.api_error == "credits_required"
 
 
 @pytest.mark.parametrize(
