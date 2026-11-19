@@ -104,18 +104,15 @@ def test_invalid_claude_section(tmp_path, monkeypatch, env):
 def test_gui_config(tmp_path):
     # GUI ポートの重複エラー
     path = tmp_path / "radiant.toml"
-    path.write_text('[gui]\nport = 8080\n', encoding="utf-8")
+    path.write_text("[gui]\nport = 8080\n", encoding="utf-8")
     with pytest.raises(ValidationError, match="gui.port と server.port は別のポートにしてください"):
         load_config(path, {})
 
     # GUI ポートの重複エラー (proxy)
-    path.write_text('[gui]\nport = 8082\n', encoding="utf-8")
+    path.write_text("[gui]\nport = 8082\n", encoding="utf-8")
     with pytest.raises(ValidationError, match="gui.port と proxy.port は別のポートにしてください"):
         load_config(path, {})
 
     # GUI ポートの環境変数による上書き
-    config = load_config(
-        path,
-        {"GUI_PORT": "8091", "SERVER_PORT": "8080", "PROXY_PORT": "8082"}
-    )
+    config = load_config(path, {"GUI_PORT": "8091", "SERVER_PORT": "8080", "PROXY_PORT": "8082"})
     assert config.gui.port == 8091
