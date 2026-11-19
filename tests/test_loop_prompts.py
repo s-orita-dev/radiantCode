@@ -31,3 +31,18 @@ def test_decompose_prompt_includes_hints_when_consulted_first():
     prompt = decompose_prompt(config, evaluation, target, [], "強調はエスケープの後に処理する")
     assert "## 助言" in prompt and "強調はエスケープの後に処理する" in prompt
     assert "## 助言" not in decompose_prompt(config, evaluation, target, [])
+
+
+def test_implement_prompt_allows_related_items_and_small_edits():
+    # 提案 33・34: 他の項目を禁じない、Edit は小さく分ける
+    from radiant.loop.policy import Action
+    from radiant.loop.prompts import implement_prompt
+
+    config = LoopConfig(root=Path("."))
+    target = Check("t", False, 1, "expected <em>")
+    evaluation = Evaluation(checks=[target, Check("u", False, 1)])
+    prompt = implement_prompt(config, Action.IMPLEMENT, evaluation, target, [], "", "")
+    assert "他の不合格の項目: u" in prompt
+    assert "対象外" not in prompt and "手を出さない" not in prompt
+    assert "一緒に通してかまいません" in prompt
+    assert "old_string は、変更する行とその前後数行だけ" in prompt

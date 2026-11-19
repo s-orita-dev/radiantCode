@@ -44,7 +44,7 @@ def _common(config: LoopConfig, evaluation: Evaluation, target: Check) -> list[s
             if len(others) > OTHER_FAILURES_LIMIT
             else ""
         )
-        lines.append(f"他の不合格の項目(今回は対象外): {shown}{more}")
+        lines.append(f"他の不合格の項目: {shown}{more}")
     return lines
 
 
@@ -88,6 +88,11 @@ def _rules(config: LoopConfig) -> list[str]:
         "- テストの入力や期待値を条件分岐などでそのまま実装に書く(決め打ちする)ことは"
         "禁止です。検出すると試行はすべて破棄されます。仕様に沿って一般的に動く実装にしてください。",
         f"- 次のパスは変更禁止です。変更すると試行はすべて破棄されます: {protected}",
+        # L5 第 11〜13 回では、Edit の出力が生成時間の大半を占めていた。大きな Edit は
+        # 7 割の行が変更なしで、関数を丸ごと書き写して置き換えていた(1 回で 15 分近くかかる例も)
+        "- Edit の old_string は、変更する行とその前後数行だけにしてください。"
+        "関数やファイルの大部分を書き写して置き換えると、出力に時間がかかり、"
+        "制限時間を超えて試行が破棄されます。大きな変更は、小さな Edit を複数回に分けてください。",
         "- 確認やデバッグのために作ったファイルは、作業の最後に削除してください。",
         "- git commit / push / ブランチの切り替えはしないでください。",
         "- radiant stop など、推論バックエンドを止める操作はしないでください。",
@@ -114,7 +119,13 @@ def implement_prompt(
     hints: str,
 ) -> str:
     lines = _common(config, evaluation, target)
-    lines += ["", "目標: この項目を 1 つだけ通すこと。他の項目には手を出さないでください。"]
+    # 他の項目を「対象外」として禁じると、1 項目ずつしか通らない(L5 第 8〜13 回では
+    # 点数の半分以上が、まとめて通った 2〜4 回の採用から来ていた)。同じ仕組みで通るなら認める
+    lines += [
+        "",
+        "目標: この項目を通すこと。同じ仕組みの修正で他の不合格の項目も通せるなら、"
+        "一緒に通してかまいません。",
+    ]
     if action in (Action.ALTERNATIVE, Action.RETRY_PARKED):
         lines += _approaches(approaches)
         if approaches:
