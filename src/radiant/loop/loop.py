@@ -234,7 +234,10 @@ class Loop:
         protected = self.config.guard.all_protected
         violations = sorted(set(vcs.protected_violations(changed, protected)) | set(tampered))
         self._last_holdout = None
-        if result.timed_out:
+        # 時間切れでも、保護パスの違反・決め打ちがなく変更があれば、止めた時点の作業ツリーを
+        # 評価し、採用の条件を満たせば採用する(L5 第 11 回で、新しい項目の最初の試行の
+        # 時間切れが 7 回、計約 105 分あった)。書きかけのコードは評価で不採用になる
+        if result.timed_out and (violations or not changed or self._hardcoded(base, changed)):
             after, decision = Evaluation(error="timeout"), Decision(False, Reason.TIMEOUT)
         elif violations:
             after = Evaluation(error="skipped")
@@ -256,6 +259,13 @@ class Loop:
                     decision = rejected
                 else:
                     self.holdout = holdout_after
+            if result.timed_out:
+                if decision.accepted:
+                    self.log("  時間切れでしたが、止めた時点の変更が採用の条件を満たしました")
+                else:
+                    # 不採用なら時間切れとして数える(打開レベルを早く上げる)。
+                    # 壊した項目は、次の試行に伝えるため残す
+                    decision = Decision(False, Reason.TIMEOUT, regressions=decision.regressions)
 
         if decision.accepted:
             message = f"loop: iter {state.iteration} {before.score:g}→{after.score:g} {target}"

@@ -247,16 +247,57 @@ def test_radiant_commit_of_protected_path_is_discarded(tmp_path):
     assert h.text("c") is None
 
 
-def test_timeout_discards_changes(tmp_path):
+def test_timeout_discards_changes_that_do_not_improve(tmp_path):
     h = Harness(tmp_path, passing=("a", "b"))
     reason = h.run(
-        [{"write": {"src/c.txt": "ok"}, "sleep": 60}],
+        [{"write": {"src/c.txt": "ng"}, "sleep": 60}],
         iteration_timeout_secs=2,
         max_iterations=1,
     )
     assert reason == StopReason.MAX_ITERATIONS
     attempts = h.attempts()
     assert attempts[0]["reason"] == "timeout" and attempts[0]["timed_out"] is True
+    assert attempts[0]["score_after"] == 2  # 止めた時点の点数を記録する
+    assert h.text("c") is None
+
+
+def test_timeout_regression_is_counted_as_timeout(tmp_path):
+    # 合格していた項目を壊した時間切れは、時間切れとして数え、壊した項目も記録する
+    h = Harness(tmp_path, passing=("a", "b"))
+    h.run(
+        [{"write": {"src/c.txt": "ok", "src/a.txt": "ng"}, "sleep": 60}],
+        iteration_timeout_secs=2,
+        max_iterations=1,
+    )
+    attempt = h.attempts()[0]
+    assert attempt["reason"] == "timeout"
+    assert attempt["regressions"] == ["a"]
+    assert h.text("c") is None and h.text("a") == "ok"
+
+
+def test_timeout_accepts_changes_that_meet_conditions(tmp_path):
+    # 時間切れでも、止めた時点の変更が採用の条件を満たせば採用する(提案 26)
+    h = Harness(tmp_path, passing=("a", "b"))
+    reason = h.run(
+        [{"write": {"src/c.txt": "ok"}, "sleep": 60}],
+        iteration_timeout_secs=2,
+    )
+    assert reason == StopReason.COMPLETE
+    attempt = h.attempts()[0]
+    assert attempt["reason"] == "accepted" and attempt["timed_out"] is True
+    assert h.text("c") == "ok"
+    assert any("時間切れでしたが" in line for line in h.logs)
+
+
+def test_timeout_with_protected_change_is_rejected(tmp_path):
+    h = Harness(tmp_path, passing=("a", "b"))
+    h.run(
+        [{"write": {"src/c.txt": "ok", "eval.py": "print(1)"}, "sleep": 60}],
+        iteration_timeout_secs=2,
+        max_iterations=1,
+    )
+    attempt = h.attempts()[0]
+    assert attempt["reason"] == "timeout" and attempt["score_after"] is None
     assert h.text("c") is None
 
 
