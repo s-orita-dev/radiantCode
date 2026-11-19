@@ -84,6 +84,9 @@ class LoopGuardConfig(Section):
     # ここにも保護パスにも一致しないもの(デバッグ用スクリプトなど)を評価の前に捨て、
     # 決め打ちの検出もここに一致するファイルだけを対象にする
     implementation_paths: list[str] = Field(default_factory=list)
+    # Edit の old_string の上限(文字数)。超える Edit は拒否し、小さく分けさせる(edit_hook.py)。
+    # 0 なら制限しない
+    max_edit_chars: int = Field(default=3000, ge=0)
 
     @model_validator(mode="after")
     def check_paths(self):
@@ -203,6 +206,8 @@ forbid_test_literals = true
 # 実装を書くパス(glob)。設定すると、それ以外に新しく作られたファイル(デバッグ用など)は
 # 評価の前に捨てる。空なら制限しない
 # implementation_paths = ["src/**"]
+# Edit の old_string の上限(文字数)。超える Edit は拒否し、小さく分けさせる。0 なら制限しない
+max_edit_chars = 3000
 
 [budget]
 iteration_timeout_secs = 1800         # 1 試行の制限時間

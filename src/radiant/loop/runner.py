@@ -60,17 +60,37 @@ def _stream_args(max_turns: int) -> list[str]:
     return ["-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns)]
 
 
+def edit_hook_settings(max_edit_chars: int) -> str:
+    """大きな Edit を拒否する PreToolUse フック(edit_hook.py)を設定する --settings の値。
+
+    フックはループと同じ Python で動かす。パスは / 区切りにし、空白を含んでもよいよう引用符で囲む
+    (Windows では Git Bash 経由で実行されることがあるため)。
+    """
+    python = Path(sys.executable).as_posix()
+    command = f'"{python}" -m radiant.loop.edit_hook {max_edit_chars}'
+    hook = {"type": "command", "command": command}
+    settings = {"hooks": {"PreToolUse": [{"matcher": "Edit|MultiEdit", "hooks": [hook]}]}}
+    return json.dumps(settings, ensure_ascii=False)
+
+
 class RadiantRunner:
-    def __init__(self, radiant_config: Path, command: list[str] | None = None):
+    def __init__(
+        self, radiant_config: Path, command: list[str] | None = None, max_edit_chars: int = 0
+    ):
         # command はテストで偽の radiant に差し替える。既定はループと同じ Python の radiant
         self.command = command or [sys.executable, "-m", "radiant.cli"]
         self.radiant_config = radiant_config
+        self.max_edit_chars = max_edit_chars
 
     def run(
         self, prompt: str, cwd: Path, timeout: float, max_turns: int, resume: str | None = None
     ) -> RunResult:
         """resume を指定すると、そのセッションの続きとして prompt を送る。"""
         args = _stream_args(max_turns)
+        if self.max_edit_chars:
+            # radiant.toml の claude.allowed_tools も --settings で渡すため、両方は併用できない
+            # (procman.claude_arguments は利用者の --settings を優先し、警告を出す)
+            args += ["--settings", edit_hook_settings(self.max_edit_chars)]
         if resume:
             args += ["--resume", resume]
         return _run_stream(

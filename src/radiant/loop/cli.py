@@ -81,7 +81,8 @@ def _run(config, options) -> int:
     if config.escalation.mode == "claude":
         # 利用者の Claude の利用枠を使う。起動前に claude が見つからなければここで止める
         advisor = ClaudeRunner(model=config.escalation.model)
-    loop = Loop(config, RadiantRunner(resolve_config_path()), manager.start, advisor=advisor)
+    runner = RadiantRunner(resolve_config_path(), max_edit_chars=config.guard.max_edit_chars)
+    loop = Loop(config, runner, manager.start, advisor=advisor)
     reason = loop.run()
     # 目標を達成した、または利用者の指定で止まった場合は正常終了とする
     normal = {
