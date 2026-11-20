@@ -119,13 +119,9 @@ def implement_prompt(
     hints: str,
 ) -> str:
     lines = _common(config, evaluation, target)
-    # 他の項目を「対象外」として禁じると、1 項目ずつしか通らない(L5 第 8〜13 回では
-    # 点数の半分以上が、まとめて通った 2〜4 回の採用から来ていた)。同じ仕組みで通るなら認める
-    lines += [
-        "",
-        "目標: この項目を通すこと。同じ仕組みの修正で他の不合格の項目も通せるなら、"
-        "一緒に通してかまいません。",
-    ]
+    # 他の項目も一緒に通してよいとした第 14・15 回は、まとめて通る採用が増えず、非公開の
+    # 点数が下がった(提案 38 で戻した)。ただし他の項目を強く禁じる文言までは戻さない
+    lines += ["", "目標: この項目を通すこと。"]
     if action in (Action.ALTERNATIVE, Action.RETRY_PARKED):
         lines += _approaches(approaches)
         if approaches:

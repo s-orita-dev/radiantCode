@@ -44,5 +44,6 @@ def test_implement_prompt_allows_related_items_and_small_edits():
     prompt = implement_prompt(config, Action.IMPLEMENT, evaluation, target, [], "", "")
     assert "他の不合格の項目: u" in prompt
     assert "対象外" not in prompt and "手を出さない" not in prompt
-    assert "一緒に通してかまいません" in prompt
+    # 提案 38 で「一緒に通してよい」は戻した
+    assert "一緒に通して" not in prompt and "目標: この項目を通すこと。" in prompt
     assert "old_string は、変更する行とその前後数行だけ" in prompt
