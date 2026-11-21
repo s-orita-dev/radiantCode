@@ -17,6 +17,8 @@ n_cpu_moe = 0
 parallel = 2
 flash_attn = true
 cache_type = "q8_0"
+# 例: n-gram の投機的デコード。写しの多い出力(Edit の old_string 等)が速くなる
+# extra_args = ["--spec-type", "ngram-simple"]
 extra_args = []
 startup_wait_secs = 300
 

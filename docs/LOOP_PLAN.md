@@ -455,3 +455,8 @@ src/radiant/loop/
   - 第 16・17 回とも、フックは一度も働かなかった。それでも「No changes to make」は各回約 35 回あった。
   - Claude Code がフックより前の入力の検査でエラーにしているためと見られる。
   - 大きな Edit の拒否(提案 36)は残す。
+
+### 生成の高速化と No changes to make(2026-11-21)
+- **n-gram の投機的デコード(提案 44):** llama-server に `--spec-type ngram-simple` を渡すと、写しの多い出力(Edit の old_string)の生成が約 1.6 倍速くなった。普通の文章は遅くならなかった。
+  - `server.extra_args` で指定する(コードの変更はない)。
+- **No changes to make の読み方を伝える(提案 45):** 実装の指示のルールに、「No changes to make は変更がすでに当たっているという意味。送り直さずに別の原因を確かめる」を加えた。
