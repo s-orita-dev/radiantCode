@@ -47,5 +47,7 @@ def test_implement_prompt_allows_related_items_and_small_edits():
     # 提案 38 で「一緒に通してよい」は戻した
     assert "一緒に通して" not in prompt and "目標: この項目を通すこと。" in prompt
     assert "old_string は、変更する行とその前後数行だけ" in prompt
-    # 提案 45: すでに当たっている Edit の送り直しを止める
+    # 提案 45・47: 変更のない Edit の送り直しを止め、2 通りの原因を伝える
     assert "No changes to make" in prompt and "送り直さず" in prompt
+    assert "すでに当たっているか、new_string に変更を書けていません" in prompt
+    assert "Read で該当行を確かめて" in prompt
