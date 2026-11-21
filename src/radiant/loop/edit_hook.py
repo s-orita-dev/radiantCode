@@ -1,15 +1,14 @@
-"""無駄な Edit を拒否する Claude Code の PreToolUse フック(L5 提案 36・40)。
+"""大きな Edit を拒否する Claude Code の PreToolUse フック(L5 提案 36)。
 
-- 大きな Edit(提案 36): L5 第 11〜14 回では、推論時間の大半が出力の生成で、その多くは
-  関数を丸ごと書き写して置き換える Edit だった(1 回で 1 万〜1.8 万文字)。指示のルール
-  だけでは守られなかったため、old_string が上限を超える Edit を拒否し、小さく分けるよう伝える。
-- 変更のない Edit(提案 40): 第 15 回では、old_string と new_string が同じ Edit が 31 回あった。
-  すでに当たっている変更を、テストが通らないのは変更が当たっていないためと誤解して送り直して
-  いた。Claude Code の既定のエラー(No changes to make)では繰り返しが止まらなかったため、
-  原因が別にあることを伝える。
+L5 第 11〜14 回では、推論時間の大半が出力の生成で、その多くは関数を丸ごと書き写して
+置き換える Edit だった(1 回で 1 万〜1.8 万文字)。指示のルールだけでは守られなかったため、
+old_string が上限を超える Edit を拒否し、小さく分けるよう伝える。
 
-どちらも拒否した時点で出力は生成済みなので、その 1 回分の時間は戻らない。同じ会話で無駄な Edit が
+拒否した時点で出力は生成済みなので、その 1 回分の時間は戻らない。同じ会話で大きな Edit が
 続くのを防ぐことが目的である。
+
+old_string と new_string が同じ Edit の拒否(提案 40)は外した(提案 43)。Claude Code が
+フックより前の入力の検査でエラーにしており、第 16・17 回ともフックに届かなかったため。
 
 使い方: python -m radiant.loop.edit_hook <上限の文字数>
 標準入力に PreToolUse の JSON を受け取り、拒否するときは理由を標準エラーに出して終了コード 2 を返す
@@ -20,13 +19,6 @@ import json
 import sys
 
 BLOCK_EXIT_CODE = 2
-
-UNCHANGED_MESSAGE = (
-    "この Edit は拒否されました。old_string と new_string が同じで、この変更はすでにファイルに"
-    "当たっています。同じ Edit を送り直しても何も変わりません。テストが通らない原因は別に"
-    "あります。ファイルを Read で読み直し、テストの出力(期待値と実際の値の差)を確かめてから、"
-    "別の箇所を直してください。"
-)
 
 
 def _edits(payload: dict) -> list[dict] | None:
@@ -49,13 +41,6 @@ def oversized_edit(payload: dict, max_chars: int) -> int | None:
     return longest if longest > max_chars else None
 
 
-def unchanged_edit(payload: dict) -> bool:
-    """old_string と new_string が同じ変更を含む。"""
-    return any(
-        edit.get("old_string", "") == edit.get("new_string", "") for edit in _edits(payload) or []
-    )
-
-
 def message(size: int, max_chars: int) -> str:
     return (
         f"この Edit は拒否されました。old_string が {size} 文字あり、上限の {max_chars} 文字を"
@@ -66,9 +51,7 @@ def message(size: int, max_chars: int) -> str:
 
 
 def block_reason(payload: dict, max_chars: int) -> str | None:
-    """拒否する理由。通すなら None。max_chars が 0 なら大きさは制限しない。"""
-    if unchanged_edit(payload):
-        return UNCHANGED_MESSAGE
+    """拒否する理由。通すなら None。max_chars が 0 なら制限しない。"""
     size = oversized_edit(payload, max_chars) if max_chars else None
     return message(size, max_chars) if size is not None else None
 

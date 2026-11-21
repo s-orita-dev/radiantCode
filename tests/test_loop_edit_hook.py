@@ -6,7 +6,6 @@ from pathlib import Path
 from radiant.loop.config import LoopConfig
 from radiant.loop.edit_hook import (
     BLOCK_EXIT_CODE,
-    UNCHANGED_MESSAGE,
     block_reason,
     main,
     oversized_edit,
@@ -79,16 +78,9 @@ def test_default_limit():
     assert LoopConfig(root=Path(".")).guard.max_edit_chars == 3000
 
 
-def test_unchanged_edit_is_blocked():
-    # 提案 40: すでに当たっている変更の送り直しを止める
+def test_unchanged_edit_is_left_to_claude_code():
+    # 提案 43: 変更のない Edit は Claude Code 自身がエラーにするので、フックでは判定しない
     same = payload("Edit", old_string="a = 1", new_string="a = 1")
-    assert block_reason(same, 3000) == UNCHANGED_MESSAGE
-    edits = [{"old_string": "x", "new_string": "y"}, {"old_string": "z", "new_string": "z"}]
-    assert block_reason(payload("MultiEdit", edits=edits), 3000) == UNCHANGED_MESSAGE
-    assert block_reason(payload("Edit", old_string="a = 1", new_string="a = 2"), 3000) is None
-    # 大きさの上限が 0(無効)でも、変更のない Edit は拒否する
-    assert block_reason(same, 0) == UNCHANGED_MESSAGE
-    assert block_reason(payload("Edit", old_string="x" * 50, new_string=""), 0) is None
-    blocked = run_hook(json.dumps(same), "3000")
-    assert blocked.returncode == BLOCK_EXIT_CODE
-    assert "すでにファイルに当たっています" in blocked.stderr.decode("utf-8")
+    assert block_reason(same, 3000) is None
+    assert block_reason(payload("Edit", old_string="x" * 11, new_string="y"), 10) is not None
+    assert block_reason(payload("Edit", old_string="x" * 11, new_string="y"), 0) is None
