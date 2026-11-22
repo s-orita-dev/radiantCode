@@ -32,7 +32,7 @@ def test_plateau_defaults():
         plateau.escalate_after,
         plateau.park_after,
         plateau.timeout_failures,
-    ) == (1, 2, 3, 8, 2)
+    ) == (1, 2, 3, 6, 2)  # 提案 52 で park_after を 8 から 6 に
 
 
 def ev(*passed: str, failed: tuple[str, ...] = (), weights: dict | None = None) -> Evaluation:

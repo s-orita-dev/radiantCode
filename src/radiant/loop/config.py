@@ -110,12 +110,14 @@ class BudgetConfig(Section):
 
 
 class PlateauConfig(Section):
-    # 既定は 1 / 2 / 3 / 8。L5 第 6・7 回で、早めに分解・相談するほうが停滞が短く点数も高かった
+    # 既定は 1 / 2 / 3 / 6。L5 第 6・7 回で、早めに分解・相談するほうが停滞が短く点数も高かった
     # (第 5 回の 2 / 4 / 6 では、相談までに約 1 時間 10 分かかった)
     retry_with_history: int = Field(default=1, ge=1)
     decompose_after: int = Field(default=2, ge=1)
     escalate_after: int = Field(default=3, ge=1)
-    park_after: int = Field(default=8, ge=1)
+    # L5 第 17・20 回では、相談しても通らない項目(backslash_escape)に約 1 時間かかった。
+    # 第 20 回は保留の後の再挑戦で通ったので、早めに保留にして他の項目に時間を回す(提案 52)
+    park_after: int = Field(default=6, ge=1)
     stall_iterations: int = Field(default=20, ge=1)
     # 保留中の項目に再挑戦させる間隔(他の項目の採用回数)と、再挑戦の回数の上限
     retry_parked_every: int = Field(default=3, ge=1)
@@ -220,7 +222,7 @@ max_hours = 0                         # 0 = 無制限
 retry_with_history = 1                # レベル 1: 失敗した方法を示し、別の方法を強制
 decompose_after = 2                   # レベル 2: 調査専用の試行でタスクを分解
 escalate_after = 3                    # レベル 3: escalation.mode に従う(分解より小さくしてもよい)
-park_after = 8                        # レベル 4: 保留して他の項目へ
+park_after = 6                        # レベル 4: 保留して他の項目へ
 stall_iterations = 20                 # 全体でこの回数コミットがなければ停止
 retry_parked_every = 3                # 保留中の項目は、他の項目がこの回数採用されるごとに再挑戦
 retry_parked_max = 2                  # 保留中の項目の再挑戦の回数の上限
