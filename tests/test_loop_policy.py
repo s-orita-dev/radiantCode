@@ -32,7 +32,7 @@ def test_plateau_defaults():
         plateau.escalate_after,
         plateau.park_after,
         plateau.timeout_failures,
-    ) == (1, 2, 3, 6, 2)  # 提案 52 で park_after を 8 から 6 に
+    ) == (1, 3, 2, 6, 2)  # 提案 52 で park_after を 6 に、L5 の終わりに相談を分解より先に
 
 
 def ev(*passed: str, failed: tuple[str, ...] = (), weights: dict | None = None) -> Evaluation:
@@ -338,8 +338,8 @@ def stop(evaluation=None, progress=None, **overrides):
         ({"iterations": 9, "budget": BudgetConfig(max_iterations=10)}, None),
         ({"elapsed_hours": 2.0, "budget": BudgetConfig(max_hours=2)}, "max_hours"),
         ({"elapsed_hours": 500.0}, None),
-        ({"iterations_since_commit": 20}, "stalled"),
-        ({"iterations_since_commit": 19}, None),
+        ({"iterations_since_commit": 30}, "stalled"),
+        ({"iterations_since_commit": 29}, None),
         ({"progress": {"b": CheckProgress(failures=8, parked=True)}}, "all_parked"),
         (
             {"progress": {"b": CheckProgress(failures=8, parked=True, retry_pending=True)}},

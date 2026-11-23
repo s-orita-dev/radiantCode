@@ -63,7 +63,7 @@ def test_always_protected_paths_are_added(tmp_path):
         ("[budget]\nmax_hours = -1\n", "max_hours"),
         ("[plateau]\ndecompose_after = 1\n", "retry_with_history < decompose_after"),
         ("[plateau]\npark_after = 3\n", "escalate_after < park_after"),
-        ("[plateau]\nescalate_after = 2\n", "別の値"),
+        ("[plateau]\nescalate_after = 3\n", "別の値"),
         ("[plateau]\nescalate_after = 1\n", "retry_with_history < escalate_after"),
         ('[escalation]\nmode = "always"\n', "mode"),
         ("[budget]\nunknown = 1\n", "unknown"),
@@ -76,11 +76,11 @@ def test_invalid_values(tmp_path, text, message):
         load_loop_config(tmp_path)
 
 
-def test_escalate_before_decompose_is_allowed(tmp_path):
-    # 相談を分解より先にする設定(提案 27)
-    write(tmp_path, "[plateau]\nescalate_after = 2\ndecompose_after = 3\n")
+def test_decompose_before_escalate_is_allowed(tmp_path):
+    # 既定は相談が先(提案 27)。分解を先にする設定も認める
+    write(tmp_path, "[plateau]\nescalate_after = 3\ndecompose_after = 2\n")
     plateau = load_loop_config(tmp_path).plateau
-    assert (plateau.escalate_after, plateau.decompose_after) == (2, 3)
+    assert (plateau.escalate_after, plateau.decompose_after) == (3, 2)
 
 
 def test_missing_config_points_to_init(tmp_path):

@@ -103,22 +103,25 @@ class LoopGuardConfig(Section):
 
 
 class BudgetConfig(Section):
-    iteration_timeout_secs: float = Field(default=1800, gt=0)
+    # L5 では第 6 回以降、15 分で回した。長い試行は大きな Edit の書き写しに時間を使っていた
+    iteration_timeout_secs: float = Field(default=900, gt=0)
     max_turns: int = Field(default=80, ge=1)
     max_iterations: int = Field(default=0, ge=0)  # 0 = 無制限
     max_hours: float = Field(default=0, ge=0)  # 0 = 無制限
 
 
 class PlateauConfig(Section):
-    # 既定は 1 / 2 / 3 / 6。L5 第 6・7 回で、早めに分解・相談するほうが停滞が短く点数も高かった
-    # (第 5 回の 2 / 4 / 6 では、相談までに約 1 時間 10 分かかった)
+    # 既定は 1 / 3 / 2 / 6。L5 第 6・7 回で、早めに分解・相談するほうが停滞が短く点数も高かった
+    # (第 5 回の 2 / 4 / 6 では、相談までに約 1 時間 10 分かかった)。
+    # 第 11 回以降は相談を分解より先にし、相談した項目はほぼ次の試行で通った(L5 の終わりに既定化)
     retry_with_history: int = Field(default=1, ge=1)
-    decompose_after: int = Field(default=2, ge=1)
-    escalate_after: int = Field(default=3, ge=1)
+    decompose_after: int = Field(default=3, ge=1)
+    escalate_after: int = Field(default=2, ge=1)
     # L5 第 17・20 回では、相談しても通らない項目(backslash_escape)に約 1 時間かかった。
     # 第 20 回は保留の後の再挑戦で通ったので、早めに保留にして他の項目に時間を回す(提案 52)
     park_after: int = Field(default=6, ge=1)
-    stall_iterations: int = Field(default=20, ge=1)
+    # 保留と再挑戦があるので、6 時間程度回す前提で少し長めにする(L5 では 30 で回した)
+    stall_iterations: int = Field(default=30, ge=1)
     # 保留中の項目に再挑戦させる間隔(他の項目の採用回数)と、再挑戦の回数の上限
     retry_parked_every: int = Field(default=3, ge=1)
     retry_parked_max: int = Field(default=2, ge=0)
@@ -212,7 +215,7 @@ forbid_test_literals = true
 max_edit_chars = 3000
 
 [budget]
-iteration_timeout_secs = 1800         # 1 試行の制限時間
+iteration_timeout_secs = 900          # 1 試行の制限時間
 max_turns = 80                        # 1 試行あたりの Claude Code のターン数
 max_iterations = 0                    # 0 = 無制限
 max_hours = 0                         # 0 = 無制限
@@ -220,10 +223,10 @@ max_hours = 0                         # 0 = 無制限
 [plateau]
 # 同じ項目の連続失敗回数で、打開レベルを上げる(retry_with_history が最小、park_after が最大)
 retry_with_history = 1                # レベル 1: 失敗した方法を示し、別の方法を強制
-decompose_after = 2                   # レベル 2: 調査専用の試行でタスクを分解
-escalate_after = 3                    # レベル 3: escalation.mode に従う(分解より小さくしてもよい)
+decompose_after = 3                   # レベル 2: 調査専用の試行でタスクを分解(相談の後)
+escalate_after = 2                    # レベル 3: escalation.mode に従う(分解より先。逆にしてもよい)
 park_after = 6                        # レベル 4: 保留して他の項目へ
-stall_iterations = 20                 # 全体でこの回数コミットがなければ停止
+stall_iterations = 30                 # 全体でこの回数コミットがなければ停止
 retry_parked_every = 3                # 保留中の項目は、他の項目がこの回数採用されるごとに再挑戦
 retry_parked_max = 2                  # 保留中の項目の再挑戦の回数の上限
 timeout_failures = 2                  # 時間切れの試行を、この回数分の失敗として数える
