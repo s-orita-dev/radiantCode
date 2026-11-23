@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator
 
 import pytest
@@ -6,6 +7,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from radiant.gui.protocol import (
     AssistantTextMessage,
+    PermissionRequestMessage,
     ResultMessage,
 )
 from radiant.gui.server import create_app
@@ -325,4 +327,136 @@ def test_websocket_disconnect_closes_session():
         pass  # 接続を確立してすぐに閉じる
 
     # セッションが閉じられていることを確認
+    assert session.closed is True
+
+
+class PermissionFakeSession:
+    def __init__(self) -> None:
+        self.answered = asyncio.Event()
+        self.allow: bool | None = None
+        self.interrupted = False
+        self.closed = False
+
+    async def send(self, text: str):
+        yield PermissionRequestMessage(request_id="r1", tool_name="Bash", input={})
+        await self.answered.wait()
+        yield AssistantTextMessage(text=f"allow={self.allow}")
+        yield ResultMessage(duration_ms=1, usage=None)
+
+    async def interrupt(self) -> None:
+        self.interrupted = True
+
+    def answer_permission(self, request_id: str, allow: bool) -> bool:
+        if request_id != "r1":
+            return False
+        self.allow = allow
+        self.answered.set()
+        return True
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _permission_client(session_factory) -> TestClient:
+    app = create_app(
+        token=TOKEN,
+        port=PORT,
+        session_factory=session_factory,
+        backend_status=lambda: {"status": "ok"},
+    )
+    return TestClient(app)
+
+
+def _connect(client: TestClient):
+    return client.websocket_connect(
+        f"/ws?token={TOKEN}", headers={"origin": f"http://127.0.0.1:{PORT}"}
+    )
+
+
+def _start_response(ws) -> None:
+    """user_message を送り、応答の途中(権限確認の待ち)まで進める"""
+    ws.send_json({"type": "user_message", "text": "hi"})
+    message = ws.receive_json()
+    assert message["type"] == "permission_request"
+    assert message["request_id"] == "r1"
+    assert message["tool_name"] == "Bash"
+
+
+def _answer(ws, request_id: str, allow: bool) -> None:
+    ws.send_json({"type": "permission_response", "request_id": request_id, "allow": allow})
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_permission_response_reaches_session(allow):
+    """許可・拒否の回答がセッションに届き、応答が続く"""
+    session = PermissionFakeSession()
+    with _connect(_permission_client(lambda: session)) as ws:
+        _start_response(ws)
+        _answer(ws, "r1", allow)
+        assert ws.receive_json() == {"type": "assistant_text", "text": f"allow={allow}"}
+        assert ws.receive_json()["type"] == "result"
+    assert session.allow is allow
+
+
+def test_permission_response_unknown_id():
+    """知らない request_id は error になり、接続は続く"""
+    session = PermissionFakeSession()
+    with _connect(_permission_client(lambda: session)) as ws:
+        _start_response(ws)
+        _answer(ws, "unknown", True)
+        assert ws.receive_json() == {"type": "error", "message": "不明な権限確認です"}
+        _answer(ws, "r1", True)
+        assert ws.receive_json()["text"] == "allow=True"
+
+
+def test_user_message_during_response():
+    """応答中の user_message は error(応答中です)になる"""
+    session = PermissionFakeSession()
+    with _connect(_permission_client(lambda: session)) as ws:
+        _start_response(ws)
+        ws.send_json({"type": "user_message", "text": "second"})
+        assert ws.receive_json() == {"type": "error", "message": "応答中です"}
+        _answer(ws, "r1", True)
+        assert ws.receive_json()["text"] == "allow=True"
+
+
+def test_interrupt_during_response():
+    """応答の途中で interrupt を送ると、セッションの interrupt が呼ばれる"""
+    session = PermissionFakeSession()
+    with _connect(_permission_client(lambda: session)) as ws:
+        _start_response(ws)
+        ws.send_json({"type": "interrupt"})
+        # 次の受信を挟み、サーバーが interrupt を処理し終えたことを保証する
+        _answer(ws, "r1", True)
+        assert ws.receive_json()["text"] == "allow=True"
+        assert session.interrupted is True
+
+
+def test_new_session_during_response():
+    """応答の途中で new_session を送ると、古いセッションを閉じて新しいセッションで続く"""
+    sessions: list[PermissionFakeSession] = []
+
+    def factory() -> PermissionFakeSession:
+        sessions.append(PermissionFakeSession())
+        return sessions[-1]
+
+    with _connect(_permission_client(factory)) as ws:
+        _start_response(ws)
+        ws.send_json({"type": "new_session"})
+        # 新しいセッションで応答が始まる(古い応答は取り消されている)
+        _start_response(ws)
+        assert len(sessions) == 2
+        assert sessions[0].closed is True
+        assert sessions[1].closed is False
+        _answer(ws, "r1", True)
+        assert ws.receive_json()["text"] == "allow=True"
+    assert sessions[0].allow is None
+    assert sessions[1].allow is True
+
+
+def test_disconnect_during_response():
+    """応答の途中で切断すると、セッションの close が呼ばれる"""
+    session = PermissionFakeSession()
+    with _connect(_permission_client(lambda: session)) as ws:
+        _start_response(ws)
     assert session.closed is True

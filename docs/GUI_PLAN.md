@@ -273,3 +273,9 @@ radiant に調査から任せた最初の実行は、`types.py`(約 3,000 行)�
 - `tests/test_gui_server.py`: サーバーのWebSocket接続、認証、エラーハンドリング、メッセージ処理に関するテストを実装しました。
 - `GuiSession`(8 章)は、server.py と session.py の両方から使うため、protocol.py に置いた。`tests/test_gui_protocol.py` も追加した。
 - レビュー(Claude): 最初の実装は、トークンをログに出すデバッグ表示(7 章の違反)、カレントディレクトリに依存する静的ファイルのパス、accept 前に閉じる 2 つ目の接続、何も送っていない user_message のテストなどがあり、2 回差し戻した。2 つ目の接続のテストは、accept 前に閉じても通ってしまう形だったので直させ、元の実装に戻すと失敗することを確かめた。
+
+### G3: 実装(radiant)
+
+- `server.py`: 応答の送信を `asyncio.create_task` の別タスクで動かし、受信ループを止めないようにした。応答中の `user_message` は「応答中です」、知らない `request_id` は「不明な権限確認です」を返す。`interrupt` はセッションへ渡し、`new_session` と切断は応答タスクを取り消してからセッションを閉じる。
+- `session.py`: SDK のクライアントに依存しない `PermissionBroker` を追加した(`request` / `answer` / `deny_all` / `can_use_tool`、既定 10 分で拒否)。SDK を実際に動かすセッションのクラスで `ClaudeAgentOptions(can_use_tool=broker.can_use_tool)` として使い、`close` で `deny_all` を呼ぶ。このクラスと `radiant gui` の起動処理(`scrub_parent_environment(os.environ)` を含む)は G5 で作る。
+- レビュー(Claude): radiant は 2 回とも手数の上限(81 ターン)で止まった。1 回目は G1・G2 の既存テスト 31 件を消し、範囲外の変更(`shutil.which` の削除、SDK に存在しない `ClaudeAgentSession` を使うクラス)をしていたため、テストを HEAD に戻して差し戻した。2 回目は本体の import 漏れ(権限回答・中断・新規セッションが実行時に NameError)、固まる `can_use_tool` のテスト、Origin をクエリに付けて 1008 で拒否されるサーバーのテストが残った。これ以上の差し戻しは割に合わないと判断し、import の修正とテスト(`can_use_tool` 1 件、サーバー側 7 件)は Claude が書き直した。サーバー側のテストは、「応答中です」「interrupt」「不明な権限確認です」の処理を外すと失敗する(最後は応答待ちで固まる)ことを確かめた。

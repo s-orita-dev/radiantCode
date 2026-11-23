@@ -256,3 +256,141 @@ def test_convert_message_unsupported_type():
     result = convert_message(message)
 
     assert len(result) == 0
+
+
+def test_permission_broker_request_allow():
+    """権限要求が許可されるテスト"""
+    import asyncio
+
+    async def run_test():
+        from radiant.gui.session import PermissionBroker
+
+        broker = PermissionBroker()
+
+        # 権限要求を非同期で開始
+        task = asyncio.create_task(broker.request("Bash", {}))
+
+        # 権限要求メッセージを受け取る
+        message = await broker.messages.get()
+        assert message.request_id is not None
+        assert message.tool_name == "Bash"
+        assert message.input == {}
+
+        # 権限を許可する
+        result = broker.answer(message.request_id, True)
+        assert result is True
+
+        # 要求が完了し、True を返す
+        allowed = await task
+        assert allowed is True
+
+    asyncio.run(run_test())
+
+
+def test_permission_broker_request_deny():
+    """権限要求が拒否されるテスト"""
+    import asyncio
+
+    async def run_test():
+        from radiant.gui.session import PermissionBroker
+
+        broker = PermissionBroker()
+
+        # 権限要求を非同期で開始
+        task = asyncio.create_task(broker.request("Bash", {}))
+
+        # 権限要求メッセージを受け取る
+        message = await broker.messages.get()
+        assert message.request_id is not None
+
+        # 権限を拒否する
+        result = broker.answer(message.request_id, False)
+        assert result is True
+
+        # 要求が完了し、False を返す
+        allowed = await task
+        assert allowed is False
+
+    asyncio.run(run_test())
+
+
+def test_permission_broker_answer_unknown_id():
+    """不明な権限要求IDに応答するテスト"""
+    from radiant.gui.session import PermissionBroker
+
+    broker = PermissionBroker()
+
+    # 不明なIDで応答
+    result = broker.answer("unknown", True)
+    assert result is False
+
+
+def test_permission_broker_deny_all():
+    """すべての権限要求を拒否するテスト"""
+    import asyncio
+
+    async def run_test():
+        from radiant.gui.session import PermissionBroker
+
+        broker = PermissionBroker()
+
+        # 権限要求を非同期で開始
+        task = asyncio.create_task(broker.request("Bash", {}))
+
+        # 権限要求メッセージを受け取る
+        message = await broker.messages.get()
+        assert message.request_id is not None
+
+        # すべての権限要求を拒否
+        broker.deny_all()
+
+        # 要求が完了し、False を返す
+        allowed = await task
+        assert allowed is False
+
+    asyncio.run(run_test())
+
+
+def test_permission_broker_timeout():
+    """権限要求がタイムアウトするテスト"""
+    import asyncio
+
+    async def run_test():
+        from radiant.gui.session import PermissionBroker
+
+        broker = PermissionBroker(timeout_secs=0.05)
+
+        # 権限要求を非同期で開始（応答なし）
+        task = asyncio.create_task(broker.request("Bash", {}))
+
+        # タイムアウトし、False を返す
+        allowed = await task
+        assert allowed is False
+
+    asyncio.run(run_test())
+
+
+def test_permission_broker_can_use_tool():
+    """can_use_tool は許可で PermissionResultAllow、拒否で PermissionResultDeny を返す"""
+    import asyncio
+
+    from claude_agent_sdk import (
+        PermissionResultAllow,
+        PermissionResultDeny,
+        ToolPermissionContext,
+    )
+
+    from radiant.gui.session import PermissionBroker
+
+    async def call(allow: bool):
+        broker = PermissionBroker()
+        # can_use_tool 自身の権限確認に答える(固まらないよう待ちに時間制限を付ける)
+        task = asyncio.create_task(broker.can_use_tool("Bash", {}, ToolPermissionContext()))
+        message = await asyncio.wait_for(broker.messages.get(), 5)
+        assert broker.answer(message.request_id, allow) is True
+        return await asyncio.wait_for(task, 5)
+
+    assert isinstance(asyncio.run(call(True)), PermissionResultAllow)
+    denied = asyncio.run(call(False))
+    assert isinstance(denied, PermissionResultDeny)
+    assert denied.message == "利用者が拒否しました"

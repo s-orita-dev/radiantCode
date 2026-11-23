@@ -1,12 +1,18 @@
+import asyncio
 import shutil
+import uuid
 from collections.abc import MutableMapping
 from pathlib import Path
+from typing import Any
 
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    PermissionResultAllow,
+    PermissionResultDeny,
     ResultMessage,
     TextBlock,
+    ToolPermissionContext,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -103,3 +109,68 @@ def convert_message(message) -> list[protocol.ServerMessage]:
     # ThinkingBlock、その他のメッセージは無視
 
     return result
+
+
+class PermissionBroker:
+    def __init__(self, timeout_secs: float = 600) -> None:
+        self.timeout_secs = timeout_secs
+        self._pending_requests: dict[str, asyncio.Future[bool]] = {}
+        self.messages: asyncio.Queue[protocol.PermissionRequestMessage] = asyncio.Queue()
+
+    async def request(self, tool_name: str, tool_input: dict[str, Any]) -> bool:
+        """権限要求を送信し、許可を得る。
+
+        Returns:
+            許可された場合は True、タイムアウトまたは拒否の場合は False
+        """
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._pending_requests[request_id] = future
+
+        try:
+            # 権限要求を送信
+            message = protocol.PermissionRequestMessage(
+                request_id=request_id, tool_name=tool_name, input=tool_input
+            )
+            await self.messages.put(message)
+
+            # 許可を得るまで待機
+            return await asyncio.wait_for(future, self.timeout_secs)
+        except TimeoutError:
+            # タイムアウト時は拒否として扱う
+            return False
+        finally:
+            # 後片付け
+            self._pending_requests.pop(request_id, None)
+
+    def answer(self, request_id: str, allow: bool) -> bool:
+        """権限要求に回答する。
+
+        Returns:
+            要求が存在し、まだ処理されていない場合は True、それ以外は False
+        """
+        future = self._pending_requests.get(request_id)
+        if future is not None and not future.done():
+            future.set_result(allow)
+            return True
+        return False
+
+    def deny_all(self) -> None:
+        """すべての保留中の権限要求を拒否する。"""
+        for future in self._pending_requests.values():
+            if not future.done():
+                future.set_result(False)
+
+    async def can_use_tool(
+        self, tool_name: str, tool_input: dict[str, Any], context: ToolPermissionContext
+    ) -> PermissionResultAllow | PermissionResultDeny:
+        """SDK がツール使用を許可するか判断するコールバック。
+
+        Returns:
+            許可された場合は PermissionResultAllow、拒否された場合は PermissionResultDeny
+        """
+        allowed = await self.request(tool_name, tool_input)
+        if allowed:
+            return PermissionResultAllow()
+        else:
+            return PermissionResultDeny(message="利用者が拒否しました")
