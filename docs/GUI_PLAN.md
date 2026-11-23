@@ -263,4 +263,13 @@ radiant に調査から任せた最初の実行は、`types.py`(約 3,000 行)�
 
 - `src/radiant/gui/protocol.py`: 6.2 章の型定義を実装しました。
 - `src/radiant/gui/session.py`: SDK メッセージ変換関数とオプション構築関数を実装しました。`MAX_TOOL_RESULT_LENGTH` 定数を定義し、ツール結果の文字数制限を実装しました。
-- `tests/test_gui_session.py`: 変換関数とオプション構築関数のテストを実装しました。ツール結果の切り詰め機能もテストに含めました。- レビュー(Claude): 2 回目の実装はテスト 15 件中 11 件が失敗した(protocol の型を import していない、トークンの代わりに state_dir を渡していた、SDK の必須引数の不足など)。1 回の差し戻しで実装は直ったが、radiant は手数の上限に達した。残った build_options のテスト 2 件(実行環境の claude の有無に依存していた)は、Claude が monkeypatch で直した。
+- `tests/test_gui_session.py`: 変換関数とオプション構築関数のテストを実装しました。ツール結果の切り詰め機能もテストに含めました。
+- レビュー(Claude): 2 回目の実装はテスト 15 件中 11 件が失敗した(protocol の型を import していない、トークンの代わりに state_dir を渡していた、SDK の必須引数の不足など)。1 回の差し戻しで実装は直ったが、radiant は手数の上限に達した。残った build_options のテスト 2 件(実行環境の claude の有無に依存していた)は、Claude が monkeypatch で直した。
+
+### G2: 実装(radiant)
+
+- `src/radiant/gui/server.py`: WebSocket経由でのブラウザとの通信機能を実装しました。認証トークンとオリジンの検証、同時接続制御、メッセージパース処理を含みます。
+- `src/radiant/gui/static/index.html`: 最小限のHTMLファイルを配置しました。
+- `tests/test_gui_server.py`: サーバーのWebSocket接続、認証、エラーハンドリング、メッセージ処理に関するテストを実装しました。
+- `GuiSession`(8 章)は、server.py と session.py の両方から使うため、protocol.py に置いた。`tests/test_gui_protocol.py` も追加した。
+- レビュー(Claude): 最初の実装は、トークンをログに出すデバッグ表示(7 章の違反)、カレントディレクトリに依存する静的ファイルのパス、accept 前に閉じる 2 つ目の接続、何も送っていない user_message のテストなどがあり、2 回差し戻した。2 つ目の接続のテストは、accept 前に閉じても通ってしまう形だったので直させ、元の実装に戻すと失敗することを確かめた。
