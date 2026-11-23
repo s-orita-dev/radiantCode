@@ -1,0 +1,258 @@
+from pathlib import Path
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ResultMessage,
+    TextBlock,
+    ThinkingBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
+
+from radiant.config import ClaudeConfig, Config
+from radiant.gui.session import (
+    MAX_TOOL_RESULT_LENGTH,
+    build_options,
+    convert_message,
+    scrub_parent_environment,
+)
+
+
+def test_scrub_parent_environment():
+    """有料バックエンドの変数を消すテスト"""
+    environ = {
+        "ANTHROPIC_API_KEY": "key1",
+        "CLAUDE_CODE_USE_BEDROCK": "true",
+        "CLAUDE_CODE_USE_VERTEX": "true",
+        "CLAUDE_CODE_USE_FOUNDRY": "true",
+        "OTHER_VAR": "value",
+    }
+
+    scrub_parent_environment(environ)
+
+    # 有料バックエンドの変数が消えていること
+    assert "ANTHROPIC_API_KEY" not in environ
+    assert "CLAUDE_CODE_USE_BEDROCK" not in environ
+    assert "CLAUDE_CODE_USE_VERTEX" not in environ
+    assert "CLAUDE_CODE_USE_FOUNDRY" not in environ
+    # 他の変数は残っていること
+    assert environ["OTHER_VAR"] == "value"
+
+
+def _options(tmp_path, monkeypatch, permission_mode=None):
+    # 実行環境の claude の有無に左右されないよう、session モジュールの which を差し替える
+    monkeypatch.setattr("radiant.gui.session.shutil.which", lambda name: "claude.exe")
+    config = Config(root=tmp_path, claude=ClaudeConfig(permission_mode=permission_mode))
+    return config, build_options(config, tmp_path)
+
+
+def test_build_options_permission_mode_none(tmp_path, monkeypatch):
+    """permission_mode が None なら渡さない"""
+    config, options = _options(tmp_path, monkeypatch)
+    assert options.permission_mode is None
+    assert Path(options.cwd) == tmp_path
+    assert options.cli_path == "claude.exe"
+    assert options.allowed_tools == config.claude.allowed_tools
+
+
+def test_build_options_permission_mode_set(tmp_path, monkeypatch):
+    """permission_mode が設定されていれば、その値を渡す"""
+    _, options = _options(tmp_path, monkeypatch, "bypassPermissions")
+    assert options.permission_mode == "bypassPermissions"
+
+
+def test_build_options_env_has_no_paid_backend_keys(tmp_path, monkeypatch):
+    """有料バックエンドの変数を消し、接続先をローカルのプロキシにする"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key1")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "true")
+    config, options = _options(tmp_path, monkeypatch)
+    assert "ANTHROPIC_API_KEY" not in options.env
+    assert "CLAUDE_CODE_USE_BEDROCK" not in options.env
+    assert options.env["ANTHROPIC_BASE_URL"] == config.proxy_url
+    # トークンは tmp_path の下の状態フォルダーに作られる
+    assert (config.state_dir / "token").exists()
+
+
+def test_convert_message_assistant_text():
+    """AssistantMessage の TextBlock を assistant_text に変換するテスト"""
+    message = AssistantMessage(
+        content=[
+            TextBlock(text="Hello, world!"),
+        ],
+        model="test",
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "assistant_text"
+    assert result[0].text == "Hello, world!"
+
+
+def test_convert_message_tool_use():
+    """AssistantMessage の ToolUseBlock を tool_use に変換するテスト"""
+    message = AssistantMessage(
+        content=[
+            ToolUseBlock(id="tool-1", name="search", input={"query": "test"}),
+        ],
+        model="test",
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "tool_use"
+    assert result[0].id == "tool-1"
+    assert result[0].name == "search"
+    assert result[0].input == {"query": "test"}
+
+
+def test_convert_message_tool_result_string():
+    """UserMessage の ToolResultBlock を tool_result に変換するテスト(文字列)"""
+    message = UserMessage(
+        content=[
+            ToolResultBlock(tool_use_id="tool-1", content="result content", is_error=False),
+        ]
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "tool_result"
+    assert result[0].tool_use_id == "tool-1"
+    assert result[0].content == "result content"
+    assert result[0].is_error is False
+
+
+def test_convert_message_tool_result_list_dict():
+    """UserMessage の ToolResultBlock を tool_result に変換するテスト(list[dict])"""
+    message = UserMessage(
+        content=[
+            ToolResultBlock(
+                tool_use_id="tool-1",
+                content=[{"type": "text", "text": "Hello"}, {"type": "text", "text": "World"}],
+                is_error=True,
+            ),
+        ]
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "tool_result"
+    assert result[0].tool_use_id == "tool-1"
+    assert result[0].content == "Hello\nWorld"
+    assert result[0].is_error is True
+
+
+def test_convert_message_tool_result_none():
+    """UserMessage の ToolResultBlock を tool_result に変換するテスト(None)"""
+    message = UserMessage(
+        content=[
+            ToolResultBlock(tool_use_id="tool-1", content=None, is_error=False),
+        ]
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "tool_result"
+    assert result[0].tool_use_id == "tool-1"
+    assert result[0].content == ""
+    assert result[0].is_error is False
+
+
+def test_convert_message_result():
+    """ResultMessage を result に変換するテスト"""
+    message = ResultMessage(
+        subtype="success",
+        duration_ms=1000,
+        duration_api_ms=500,
+        is_error=False,
+        num_turns=1,
+        session_id="session-1",
+        usage={"input_tokens": 1},
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "result"
+    assert result[0].duration_ms == 1000
+    assert result[0].usage == {"input_tokens": 1}
+
+
+def test_convert_message_thinking_block():
+    """ThinkingBlock を無視するテスト"""
+    message = AssistantMessage(
+        content=[
+            ThinkingBlock(thinking="thinking...", signature="signature"),
+        ],
+        model="test",
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 0
+
+
+def test_convert_message_user_message_string_content():
+    """文字列の UserMessage.content を無視するテスト"""
+    message = UserMessage(content="string content")
+
+    result = convert_message(message)
+
+    assert len(result) == 0
+
+
+def test_convert_message_tool_result_truncate():
+    """ツール結果が20,000文字を超える場合に切り詰めするテスト"""
+    # 20,001文字の文字列を作成
+    long_content = "a" * (MAX_TOOL_RESULT_LENGTH + 1)
+
+    message = UserMessage(
+        content=[
+            ToolResultBlock(tool_use_id="tool-1", content=long_content, is_error=False),
+        ]
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "tool_result"
+    assert len(result[0].content) == MAX_TOOL_RESULT_LENGTH + len(
+        f"({MAX_TOOL_RESULT_LENGTH + 1} 文字中、先頭 {MAX_TOOL_RESULT_LENGTH} 文字を表示)"
+    )
+    assert result[0].content.endswith(
+        f"({MAX_TOOL_RESULT_LENGTH + 1} 文字中、先頭 {MAX_TOOL_RESULT_LENGTH} 文字を表示)"
+    )
+
+
+def test_convert_message_tool_result_exactly_20k():
+    """ツール結果がちょうど20,000文字の場合に切り詰めしないテスト"""
+    # 20,000文字の文字列を作成
+    long_content = "a" * MAX_TOOL_RESULT_LENGTH
+
+    message = UserMessage(
+        content=[
+            ToolResultBlock(tool_use_id="tool-1", content=long_content, is_error=False),
+        ]
+    )
+
+    result = convert_message(message)
+
+    assert len(result) == 1
+    assert result[0].type == "tool_result"
+    assert len(result[0].content) == MAX_TOOL_RESULT_LENGTH
+    assert not result[0].content.endswith("文字を表示)")
+
+
+def test_convert_message_unsupported_type():
+    """サポートされていない型のメッセージを無視するテスト"""
+    # 任意のオブジェクトでテスト
+    message = "unsupported message type"
+
+    result = convert_message(message)
+
+    assert len(result) == 0

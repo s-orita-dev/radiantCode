@@ -240,3 +240,27 @@ class GuiSession(Protocol):
 ## 12. 実装メモ
 
 (実装者が追記する。SDK で確認した API、本書との差分とその理由、実機確認の結果など)
+
+### G1: SDK の調査結果(2026-11-23、Claude が確認)
+radiant に調査から任せた最初の実行は、`types.py`(約 3,000 行)を読み直し続けて手数の上限(80)に達し、コードを書けなかった。調査は Claude が行い、結果をここに書いてから実装を任せる。
+
+確認したのは `claude-agent-sdk` 0.2.187(`.venv/Lib/site-packages/claude_agent_sdk/`)。8 章の想定との違いはない。
+
+| 用途 | 実物の名前 |
+|---|---|
+| 対話型のクライアント | `ClaudeSDKClient(options)`。`connect()`、`query(prompt)`、`receive_response()`(1 回の応答の終わり=`ResultMessage` まで)、`interrupt()`、`disconnect()`。`async with` でも使える |
+| オプション | `ClaudeAgentOptions`(dataclass)。`cwd: str \| Path \| None`、`env: dict[str, str]`、`cli_path: str \| Path \| None`、`permission_mode: PermissionMode \| None`、`allowed_tools: list[str]`、`can_use_tool: CanUseTool \| None` |
+| 権限モード | `PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"]` |
+| 権限確認(G3) | `can_use_tool(tool_name, input, context: ToolPermissionContext)` が `PermissionResultAllow` か `PermissionResultDeny` を返す |
+| メッセージ | `AssistantMessage.content: list[ContentBlock]`、`UserMessage.content: str \| list[ContentBlock]`、`ResultMessage(subtype, duration_ms, duration_api_ms, is_error, num_turns, session_id, usage=None, ...)`。他に `SystemMessage`、`StreamEvent` などがあるが、MVP では無視する |
+| ブロック | `TextBlock(text)`、`ThinkingBlock(thinking, signature)`、`ToolUseBlock(id, name, input)`、`ToolResultBlock(tool_use_id, content: str \| list[dict] \| None = None, is_error: bool \| None = None)` |
+
+- ツール結果は `UserMessage` の `content` の中の `ToolResultBlock` として届く。`content` が `list[dict]` のときは、`type == "text"` の要素の `text` をつなげて文字列にする。
+- **env は親プロセスの環境変数とマージされる**(`_internal/transport/subprocess_cli.py`: `{**os.environ, "CLAUDE_CODE_ENTRYPOINT": "sdk-py", **options.env, ...}`)。`claude_environment()` で消した `ANTHROPIC_API_KEY` などは、親の `os.environ` から引き継がれてしまう。7 章のとおり、GUI プロセスの `os.environ` からも消す必要がある。
+- **Windows のイベントループ:** uvicorn 0.54 の asyncio ループは、Windows では `use_subprocess=False` のとき `ProactorEventLoop` を使う(`uvicorn/loops/asyncio.py`)。Python 3.12 の Windows の既定も Proactor で、子プロセスを起動できる。
+
+### G1: 実装(radiant)
+
+- `src/radiant/gui/protocol.py`: 6.2 章の型定義を実装しました。
+- `src/radiant/gui/session.py`: SDK メッセージ変換関数とオプション構築関数を実装しました。`MAX_TOOL_RESULT_LENGTH` 定数を定義し、ツール結果の文字数制限を実装しました。
+- `tests/test_gui_session.py`: 変換関数とオプション構築関数のテストを実装しました。ツール結果の切り詰め機能もテストに含めました。- レビュー(Claude): 2 回目の実装はテスト 15 件中 11 件が失敗した(protocol の型を import していない、トークンの代わりに state_dir を渡していた、SDK の必須引数の不足など)。1 回の差し戻しで実装は直ったが、radiant は手数の上限に達した。残った build_options のテスト 2 件(実行環境の claude の有無に依存していた)は、Claude が monkeypatch で直した。

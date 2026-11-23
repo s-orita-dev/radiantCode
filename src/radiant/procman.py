@@ -427,15 +427,19 @@ class ProcessManager:
                 self._stop_one(name)
 
 
+# 引き継いだプロバイダー設定で、有料のクラウドバックエンドへ接続されないようにする。
+PAID_BACKEND_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
 def claude_environment(config: Config, token: str) -> dict[str, str]:
     env = dict(os.environ)
     # 引き継いだプロバイダー設定で、有料のクラウドバックエンドへ接続されないようにする。
-    for key in (
-        "ANTHROPIC_API_KEY",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ):
+    for key in PAID_BACKEND_KEYS:
         env.pop(key, None)
     env.update(
         ANTHROPIC_BASE_URL=config.proxy_url,
