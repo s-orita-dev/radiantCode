@@ -310,5 +310,6 @@ radiant に調査から任せた最初の実行は、`types.py`(約 3,000 行)�
 
 - `uv run radiant gui --port 8096 --no-browser --cwd <作業用ディレクトリ>` を実行し、内蔵ブラウザで URL を開いた。ヘッダーに作業ディレクトリと `server=OK proxy=OK` が出た。Qwen3-Coder-30B-A3B(llama.cpp Vulkan)で「hello.txt を作成して『こんにちは radiant』と書き込み、内容を表示」を送ると、Write → Read のツール表示と応答が出て 63.7 秒で完了し、ファイルの中身も正しかった(受け入れ条件を満たす)。
 - 最初は Claude Code のセッション内から起動したため、親の `CLAUDE*` 変数(ホストの認証情報)が子の claude に渡り、プロキシが 401 を返した。`CLAUDE*` を外して起動すると動いた。通常のターミナルからの起動では起きないので、README に注意として書いた。
-- `radiant.toml` が `permission_mode = "bypassPermissions"` のため、SDK は `can_use_tool` を呼ばない(SDK が `CanUseToolShadowedWarning` を出す)。実際のモデルでの権限ダイアログは未確認で、偽のセッションでの確認(G4)のみ。
+- `radiant.toml` が `permission_mode = "bypassPermissions"` のため、SDK は `can_use_tool` を呼ばない(SDK が `CanUseToolShadowedWarning` を出す)。
+- 権限ダイアログの実機確認(Claude): `radiant.toml` は変えず、読み込んだ設定の `permission_mode` だけを None にして `run_gui` を呼ぶ一時スクリプトで起動した。「deny.txt を作成」では Write のダイアログ(ツール名と file_path・content)が出て、拒否するとモデルが「許可が得られませんでした」と答えて完了し、ファイルは作られなかった(88.1 秒)。続けて同じセッションで「allow.txt を作成」を許可すると、ファイルが作られ中身も正しかった(38.3 秒)。
 - 出力をファイルへリダイレクトすると、URL の `print` がバッファされて uvicorn のログより後に出る(ターミナルでは問題ない)。
