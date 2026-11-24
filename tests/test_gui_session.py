@@ -1,18 +1,23 @@
 from pathlib import Path
 
+import pytest
 from claude_agent_sdk import (
     AssistantMessage,
+    ClaudeAgentOptions,
     ResultMessage,
     TextBlock,
     ThinkingBlock,
+    ToolPermissionContext,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
 )
 
 from radiant.config import ClaudeConfig, Config
+from radiant.gui import protocol
 from radiant.gui.session import (
     MAX_TOOL_RESULT_LENGTH,
+    SdkGuiSession,
     build_options,
     convert_message,
     scrub_parent_environment,
@@ -394,3 +399,188 @@ def test_permission_broker_can_use_tool():
     denied = asyncio.run(call(False))
     assert isinstance(denied, PermissionResultDeny)
     assert denied.message == "利用者が拒否しました"
+
+
+class FakeClient:
+    def __init__(self, options):
+        self.options = options
+        self.calls = []
+
+    async def connect(self):
+        self.calls.append("connect")
+
+    async def query(self, text):
+        self.calls.append(("query", text))
+
+    async def receive_response(self):
+        # 本物の SDK と同じく、応答の途中で権限確認のコールバックを呼んで待つ
+        result = await self.options.can_use_tool("Bash", {"command": "ls"}, ToolPermissionContext())
+        yield AssistantMessage(
+            content=[TextBlock(text=f"behavior={result.behavior}")], model="fake"
+        )
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=5,
+            duration_api_ms=5,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+        )
+
+    async def interrupt(self):
+        self.calls.append("interrupt")
+
+    async def disconnect(self):
+        self.calls.append("disconnect")
+
+
+def test_sdk_gui_session_allow():
+    """SdkGuiSession で権限が許可されるテスト"""
+    import asyncio
+
+    async def run_test():
+        session = SdkGuiSession(ClaudeAgentOptions(), client_factory=FakeClient)
+        agen = session.send("hi")
+        # 最初の応答は権限確認要求
+        message = await anext(agen)
+        assert isinstance(message, protocol.PermissionRequestMessage)
+        assert message.tool_name == "Bash"
+        assert message.input == {"command": "ls"}
+        # 権限を許可する
+        assert session.answer_permission(message.request_id, True) is True
+        # 次の応答は SDK の結果
+        message = await anext(agen)
+        assert isinstance(message, protocol.AssistantTextMessage)
+        assert message.text == "behavior=allow"
+        # 次の応答は result メッセージ
+        message = await anext(agen)
+        assert isinstance(message, protocol.ResultMessage)
+        # 最後の応答は StopAsyncIteration で終了
+        try:
+            await anext(agen)
+            pytest.fail("Expected StopAsyncIteration")
+        except StopAsyncIteration:
+            pass
+
+    asyncio.run(run_test())
+
+
+def test_sdk_gui_session_deny():
+    """SdkGuiSession で権限が拒否されるテスト"""
+    import asyncio
+
+    async def run_test():
+        session = SdkGuiSession(ClaudeAgentOptions(), client_factory=FakeClient)
+        agen = session.send("hi")
+        # 最初の応答は権限確認要求
+        message = await anext(agen)
+        assert isinstance(message, protocol.PermissionRequestMessage)
+        # 権限を拒否する
+        assert session.answer_permission(message.request_id, False) is True
+        # 次の応答は SDK の結果
+        message = await anext(agen)
+        assert isinstance(message, protocol.AssistantTextMessage)
+        assert message.text == "behavior=deny"
+        # 次の応答は result メッセージ
+        message = await anext(agen)
+        assert isinstance(message, protocol.ResultMessage)
+        # 最後の応答は StopAsyncIteration で終了
+        try:
+            await anext(agen)
+            pytest.fail("Expected StopAsyncIteration")
+        except StopAsyncIteration:
+            pass
+
+    asyncio.run(run_test())
+
+
+def test_sdk_gui_session_connect_once():
+    """SdkGuiSession は接続を1回だけ行うテスト"""
+    import asyncio
+
+    async def run_test():
+        session = SdkGuiSession(ClaudeAgentOptions(), client_factory=FakeClient)
+        # 1回目
+        agen = session.send("hi")
+        message = await anext(agen)
+        assert isinstance(message, protocol.PermissionRequestMessage)
+        assert session.answer_permission(message.request_id, True) is True
+        await anext(agen)
+        await anext(agen)
+        try:
+            await anext(agen)
+            raise AssertionError("Expected StopAsyncIteration")
+        except StopAsyncIteration:
+            pass
+
+        # 2回目
+        agen = session.send("hi2")
+        message = await anext(agen)
+        assert isinstance(message, protocol.PermissionRequestMessage)
+        assert session.answer_permission(message.request_id, True) is True
+        await anext(agen)
+        await anext(agen)
+        try:
+            await anext(agen)
+            raise AssertionError("Expected StopAsyncIteration")
+        except StopAsyncIteration:
+            pass
+
+        # 接続は1回だけ
+        assert session._client.calls == ["connect", ("query", "hi"), ("query", "hi2")]
+
+    asyncio.run(run_test())
+
+
+def test_sdk_gui_session_close():
+    """SdkGuiSession close テスト"""
+    import asyncio
+
+    async def run_test():
+        session = SdkGuiSession(ClaudeAgentOptions(), client_factory=FakeClient)
+        agen = session.send("hi")
+        message = await anext(agen)
+        assert isinstance(message, protocol.PermissionRequestMessage)
+        # close で権限確認を拒否
+        await session.close()
+        # 次の応答は SDK の結果（deny_all により behavior=deny）
+        message = await anext(agen)
+        assert isinstance(message, protocol.AssistantTextMessage)
+        assert message.text == "behavior=deny"
+        # 次の応答は result メッセージ
+        message = await anext(agen)
+        assert isinstance(message, protocol.ResultMessage)
+        # disconnect が呼ばれる
+        assert session._client.calls == ["connect", ("query", "hi"), "disconnect"]
+
+    asyncio.run(run_test())
+
+
+def test_sdk_gui_session_interrupt():
+    """SdkGuiSession interrupt テスト"""
+    import asyncio
+
+    async def run_test():
+        # 接続前に中断
+        session = SdkGuiSession(ClaudeAgentOptions(), client_factory=FakeClient)
+        await session.interrupt()
+        assert session._client.calls == []
+
+        # 接続後に中断
+        agen = session.send("hi")
+        message = await anext(agen)
+        assert isinstance(message, protocol.PermissionRequestMessage)
+        assert session.answer_permission(message.request_id, True) is True
+        await anext(agen)
+        await session.interrupt()
+        assert session._client.calls == ["connect", ("query", "hi"), "interrupt"]
+
+    asyncio.run(run_test())
+
+
+def test_sdk_gui_session_options_can_use_tool():
+    """SdkGuiSession が options.can_use_tool を設定するテスト"""
+
+    options = ClaudeAgentOptions()
+    SdkGuiSession(options, client_factory=FakeClient)
+    assert options.can_use_tool is not None

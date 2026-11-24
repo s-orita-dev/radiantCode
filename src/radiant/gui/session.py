@@ -1,13 +1,15 @@
 import asyncio
+import logging
 import shutil
 import uuid
-from collections.abc import MutableMapping
+from collections.abc import AsyncIterator, Callable, MutableMapping
 from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    ClaudeSDKClient,
     PermissionResultAllow,
     PermissionResultDeny,
     ResultMessage,
@@ -21,6 +23,8 @@ from claude_agent_sdk import (
 from radiant.config import Config
 from radiant.gui import protocol
 from radiant.procman import PAID_BACKEND_KEYS, claude_environment, ensure_token
+
+logger = logging.getLogger(__name__)
 
 # ツール結果の最大文字数
 MAX_TOOL_RESULT_LENGTH = 20_000
@@ -174,3 +178,68 @@ class PermissionBroker:
             return PermissionResultAllow()
         else:
             return PermissionResultDeny(message="利用者が拒否しました")
+
+
+class SdkGuiSession:
+    """Agent SDK の対話クライアントを GuiSession として使う。
+
+    権限確認は SDK のコールバック(can_use_tool)から PermissionBroker の待ち行列に入るので、
+    send() では SDK の応答と権限確認の両方を待ち、先に来た方から画面へ流す。
+    """
+
+    def __init__(
+        self,
+        options: ClaudeAgentOptions,
+        client_factory: Callable[[ClaudeAgentOptions], Any] = ClaudeSDKClient,
+        permission_timeout_secs: float = 600,
+    ) -> None:
+        self._broker = PermissionBroker(permission_timeout_secs)
+        options.can_use_tool = self._broker.can_use_tool
+        self._client = client_factory(options)
+        self._connected = False
+
+    async def send(self, text: str) -> AsyncIterator[protocol.ServerMessage]:
+        if not self._connected:
+            await self._client.connect()
+            self._connected = True
+        await self._client.query(text)
+        response = self._client.receive_response().__aiter__()
+        next_message = asyncio.ensure_future(anext(response))
+        next_permission = asyncio.ensure_future(self._broker.messages.get())
+        try:
+            while True:
+                done, _ = await asyncio.wait(
+                    {next_message, next_permission}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if next_permission in done:
+                    yield next_permission.result()
+                    next_permission = asyncio.ensure_future(self._broker.messages.get())
+                if next_message in done:
+                    try:
+                        message = next_message.result()
+                    except StopAsyncIteration:
+                        break
+                    for converted in convert_message(message):
+                        yield converted
+                    next_message = asyncio.ensure_future(anext(response))
+        finally:
+            next_permission.cancel()
+            next_message.cancel()
+
+    async def interrupt(self) -> None:
+        if self._connected:
+            await self._client.interrupt()
+
+    def answer_permission(self, request_id: str, allow: bool) -> bool:
+        return self._broker.answer(request_id, allow)
+
+    async def close(self) -> None:
+        # 回答待ちの権限確認は拒否にする(7 章: 切断は拒否)
+        self._broker.deny_all()
+        if self._connected:
+            self._connected = False
+            try:
+                await self._client.disconnect()
+            except Exception:
+                # 画面の切断は止めない。原因はログに残す
+                logger.warning("SDK クライアントの切断に失敗しました", exc_info=True)

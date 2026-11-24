@@ -27,6 +27,7 @@ def create_app(
     *,
     token: str,
     port: int,
+    cwd: str = "",
     session_factory: Callable[[], GuiSession],
     backend_status: Callable[[], dict],
 ) -> FastAPI:
@@ -35,6 +36,7 @@ def create_app(
     Args:
         token: 認証トークン
         port: ポート番号
+        cwd: 作業ディレクトリ
         session_factory: セッションを生成するファクトリ関数
         backend_status: バックエンドの状態を返す関数
 
@@ -53,7 +55,7 @@ def create_app(
         token_param = request.query_params.get("token")
         if not token_param or not secrets.compare_digest(token_param, token):
             raise HTTPException(status_code=403, detail="Invalid token")
-        return {"backend": backend_status()}
+        return {"backend": await asyncio.to_thread(backend_status), "cwd": cwd}
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket):

@@ -43,10 +43,12 @@ function updateBackendStatus() {
         .map(([key, value]) => `${key}=${value}`)
         .join(" ");
       backend.textContent = statusText;
+      document.getElementById("cwd").textContent = data.cwd || "";
     })
     .catch(error => {
       console.error("backend 状態の取得に失敗:", error);
       document.getElementById("backend").textContent = "backend 不明";
+      document.getElementById("cwd").textContent = "";
     });
 }
 

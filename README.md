@@ -63,6 +63,19 @@ cd C:\projects\my-app
 radiant
 ```
 
+### ブラウザの画面で使う（radiant gui）
+
+```powershell
+uv run radiant gui                          # 既定: 127.0.0.1:8090、ブラウザを自動で開く
+uv run radiant gui --port 8091 --no-browser --cwd C:\projects\my-app
+```
+
+バックエンドを起動し、Agent SDK経由のClaude Codeをブラウザから操作するサーバーを`127.0.0.1`で起動します。表示されるURL（`?token=...`付き）を開いてください。トークンは起動のたびに作り直し、無いか誤っていると接続できません。画面では送信・中断・新規セッション、ツールの入出力の展開、権限確認への許可・拒否ができます。`Ctrl+C`でGUIサーバーだけを止めます（バックエンドは`radiant stop`で止めます）。
+
+- `--cwd`はClaude Codeの作業ディレクトリです（既定は実行した場所）。`--port`は`server.port`・`proxy.port`と同じにできません。既定値は`radiant.toml`の`[gui]`（`port`、`open_browser`）で変えられます。
+- `[claude] permission_mode = "bypassPermissions"`のときは、すべてのツールが確認なしで実行され、画面の権限確認は出ません。
+- 起動時に`ANTHROPIC_API_KEY`などの有料バックエンドの環境変数を消します。Claude Codeのセッション内（`CLAUDE*`変数を引き継ぐ環境）から起動すると、親の認証情報が優先されてプロキシが401を返すことがあります。通常のターミナルから起動してください。
+
 ## 設定
 
 優先順位は**環境変数 > radiant.toml > 既定値**です。キーを大文字にした環境変数（`THINKING=1`など）、またはセクション付きの名前（`PROXY_THINKING=1`）が使えます。重複する`port`／`host`は`SERVER_PORT`／`PROXY_PORT`／`SERVER_HOST`／`PROXY_HOST`で区別します。他のツールと衝突しやすい汎用名（`mode`、`engine`、`backend`、`parallel`、`concurrency`、`allow_hosts`、`extra_args`、`model_path`、`binary_dir`、`timeout_secs`）は接頭辞なしでは受け付けないため、`GUARD_MODE`や`SERVER_PARALLEL`のようにセクション付きで指定してください。`PROXY_CONCURRENCY`、`GUARD`、`GUARD_ALLOW_HOSTS`、`EOCC_TTL_HOURS`も使えます。配列の環境変数はJSON配列またはカンマ区切りです。`extra_args`に空白を含む引数を設定する場合はJSON配列を使ってください。

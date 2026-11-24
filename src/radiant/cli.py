@@ -157,7 +157,8 @@ def run(args: list[str]) -> int:
         print(f"結果: {report['output']}")
         return 0
     if command == "gui":
-        # GUI サーバーの起動処理は後続の実装で行う
+        from radiant.gui.launcher import run_gui
+
         parser = argparse.ArgumentParser(prog="radiant gui")
         parser.add_argument("--port", type=int, default=config.gui.port)
         parser.add_argument("--no-browser", action="store_true")
@@ -170,9 +171,13 @@ def run(args: list[str]) -> int:
             parser.error("--port は server.port または proxy.port と同じにできません")
         if options.cwd and not options.cwd.is_dir():
             parser.error("--cwd は存在するディレクトリを指定してください")
-        # TODO: GUI サーバーを起動する処理を実装
-        print("GUI サーバーを起動する処理は後続フェーズで実装します")
-        return 0
+        cwd = (options.cwd or Path.cwd()).resolve()
+        return run_gui(
+            config,
+            port=options.port,
+            cwd=cwd,
+            open_browser=config.gui.open_browser and not options.no_browser,
+        )
     claude = shutil.which("claude")
     if not claude:
         raise RuntimeError("Claude Code がありません。公式インストーラーで導入してください")

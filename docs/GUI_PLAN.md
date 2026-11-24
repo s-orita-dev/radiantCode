@@ -206,7 +206,8 @@ class GuiSession(Protocol):
 - WebSocket が切れたら画面上部に表示し、3 秒ごとに再接続を試みる。
 - ダーク/ライトは `prefers-color-scheme` に従う。外部 CDN は使わない。
 
----
+### G5: 実装(radiant、1 回目: SdkGuiSession)
+SDK クライアントの対話機能を GUI セッションとして実装し、権限確認と応答の処理を完了した。
 
 ## 10. 実装フェーズ
 
@@ -292,3 +293,22 @@ radiant に調査から任せた最初の実行は、`types.py`(約 3,000 行)�
 - サーバーはまだ `status` を送らないため、応答中かどうかは画面側で判断する(送信で応答中、`result` か「応答の処理中にエラーが発生しました」で待機)。作業ディレクトリの表示には、G5 でサーバーが `status` を送る必要がある。
 - レビュー(Claude): radiant は 2 回とも手数の上限で止まった。1 回目は switch 内の変数名の重複を直すのに手数を使い、2 回目は作業ディレクトリを見失って、Claude Code の会話履歴の置き場(`~/.claude/projects/C--projects-radiantCode/`)に `src/`・`tests/` のコピーを作っていた(リポジトリ外。中身は不要な別版)。本物には Esc の修正・デバッグ出力の削除・未接続時の送信防止・CSS の重複削除が入った。残ったテストの追記(type の網羅、`textContent`・`isComposing`)は Claude が書いた。
 - 手動確認(Claude、偽のセッションと uvicorn、内蔵ブラウザ): 送信→応答表示、経過秒数、ツールの展開と結果の追記、権限ダイアログ(許可・拒否・Esc)、中断、新規、サーバー停止→バナー→再接続を確かめた。`<b>` や `<img onerror>` を含む文字列は文字のまま表示された。**このとき、依存に WebSocket のライブラリが無く、uvicorn が `/ws` を受け付けない(`Unsupported upgrade request`)ことが分かった。** TestClient はこれを使わないためテストでは見つからない。手動確認は `uv run --with websockets` で行った。G5 で `websockets` を依存に追加する。
+
+### G5: 実装(radiant、1 回目: SdkGuiSession)
+
+- `src/radiant/gui/session.py` に `SdkGuiSession` クラスを追加しました。このクラスは SDK のクライアントを `GuiSession` インターフェースとしてラップし、権限確認の処理と応答メッセージの変換を行います。
+- `tests/test_gui_session.py` に `SdkGuiSession` のテストを追加しました。テストでは、権限の許可/拒否、接続の重複防止、セッション終了時の動作、中断処理、オプションの設定などを検証しています。
+- `pyproject.toml` に `websockets>=13,<17` を依存関係として追加しました。これにより、WebSocket 接続が可能になります。
+
+### G5: 実装(radiant、2 回目: 起動処理)
+
+- `src/radiant/gui/launcher.py` に `run_gui` を追加した。順に、有料バックエンドの環境変数を消し、`claude --version` をログに出し、バックエンドを起動し、トークンを作って URL を表示しブラウザを開き、uvicorn を `127.0.0.1` 固定・アクセスログなしで動かす。`radiant gui` はこれを呼ぶ。
+- 作業ディレクトリは WebSocket の `status` ではなく `/api/status` の `cwd` で画面に渡す(`status` を接続直後に送ると既存のサーバーテストが受信順で多数壊れるため)。`backend_status` は数秒かかることがあるので `asyncio.to_thread` で呼ぶ。
+- レビュー(Claude): radiant は手数の上限で止まった。本体は指示どおりだったが、`create_app` に未定義の `MockGuiSession` を使う既定値を足しており、テストは失敗(トークンを関数のクロージャから取り出して 403)し、`os.environ` を戻さない副作用もあった。Claude が既定値を戻し、tests/test_gui_launcher.py を書き直した。
+
+### G5: 実機確認(Claude)
+
+- `uv run radiant gui --port 8096 --no-browser --cwd <作業用ディレクトリ>` を実行し、内蔵ブラウザで URL を開いた。ヘッダーに作業ディレクトリと `server=OK proxy=OK` が出た。Qwen3-Coder-30B-A3B(llama.cpp Vulkan)で「hello.txt を作成して『こんにちは radiant』と書き込み、内容を表示」を送ると、Write → Read のツール表示と応答が出て 63.7 秒で完了し、ファイルの中身も正しかった(受け入れ条件を満たす)。
+- 最初は Claude Code のセッション内から起動したため、親の `CLAUDE*` 変数(ホストの認証情報)が子の claude に渡り、プロキシが 401 を返した。`CLAUDE*` を外して起動すると動いた。通常のターミナルからの起動では起きないので、README に注意として書いた。
+- `radiant.toml` が `permission_mode = "bypassPermissions"` のため、SDK は `can_use_tool` を呼ばない(SDK が `CanUseToolShadowedWarning` を出す)。実際のモデルでの権限ダイアログは未確認で、偽のセッションでの確認(G4)のみ。
+- 出力をファイルへリダイレクトすると、URL の `print` がバッファされて uvicorn のログより後に出る(ターミナルでは問題ない)。

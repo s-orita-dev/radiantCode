@@ -86,7 +86,22 @@ def test_get_status_correct_token():
     client = TestClient(app)
     response = client.get(f"/api/status?token={TOKEN}")
     assert response.status_code == 200
-    assert response.json() == {"backend": {"status": "ok", "version": "1.0"}}
+    assert response.json() == {"backend": {"status": "ok", "version": "1.0"}, "cwd": ""}
+
+
+def test_create_app_with_cwd():
+    """create_app に cwd を渡した場合、/api/status に cwd が含まれることをテスト"""
+    app = create_app(
+        token=TOKEN,
+        port=PORT,
+        cwd="C:/work",
+        session_factory=lambda: MockGuiSession(),
+        backend_status=lambda: {"status": "ok"},
+    )
+    client = TestClient(app)
+    response = client.get(f"/api/status?token={TOKEN}")
+    assert response.status_code == 200
+    assert response.json() == {"backend": {"status": "ok"}, "cwd": "C:/work"}
 
 
 def test_get_index():
