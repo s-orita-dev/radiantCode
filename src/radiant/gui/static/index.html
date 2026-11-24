@@ -1,9 +1,33 @@
 <!DOCTYPE html>
-<html>
+<html lang="ja">
 <head>
-    <title>radiant gui</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>radiant gui</title>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <h1>radiant gui(画面は G4 で作る)</h1>
+  <header id="header">
+    <span class="brand">radiant</span>
+    <span id="cwd"></span>
+    <span id="backend">確認中</span>
+    <span id="elapsed"></span>
+    <button id="new-session">新規</button>
+  </header>
+  <div id="banner" hidden>接続が切れました。再接続を試みています...</div>
+  <main id="log"></main>
+  <form id="input-form">
+    <textarea id="input" rows="3" placeholder="メッセージを入力(Enter で送信、Shift+Enter で改行)"></textarea>
+    <button id="send" type="submit">送信</button>
+    <button id="interrupt" type="button" disabled>中断</button>
+  </form>
+  <dialog id="permission-dialog">
+    <h2>ツールの実行を許可しますか?</h2>
+    <p id="permission-tool"></p>
+    <pre id="permission-input"></pre>
+    <button id="permission-allow" type="button">許可</button>
+    <button id="permission-deny" type="button">拒否</button>
+  </dialog>
+  <script src="app.js"></script>
 </body>
 </html>

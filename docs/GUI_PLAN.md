@@ -279,3 +279,16 @@ radiant に調査から任せた最初の実行は、`types.py`(約 3,000 行)�
 - `server.py`: 応答の送信を `asyncio.create_task` の別タスクで動かし、受信ループを止めないようにした。応答中の `user_message` は「応答中です」、知らない `request_id` は「不明な権限確認です」を返す。`interrupt` はセッションへ渡し、`new_session` と切断は応答タスクを取り消してからセッションを閉じる。
 - `session.py`: SDK のクライアントに依存しない `PermissionBroker` を追加した(`request` / `answer` / `deny_all` / `can_use_tool`、既定 10 分で拒否)。SDK を実際に動かすセッションのクラスで `ClaudeAgentOptions(can_use_tool=broker.can_use_tool)` として使い、`close` で `deny_all` を呼ぶ。このクラスと `radiant gui` の起動処理(`scrub_parent_environment(os.environ)` を含む)は G5 で作る。
 - レビュー(Claude): radiant は 2 回とも手数の上限(81 ターン)で止まった。1 回目は G1・G2 の既存テスト 31 件を消し、範囲外の変更(`shutil.which` の削除、SDK に存在しない `ClaudeAgentSession` を使うクラス)をしていたため、テストを HEAD に戻して差し戻した。2 回目は本体の import 漏れ(権限回答・中断・新規セッションが実行時に NameError)、固まる `can_use_tool` のテスト、Origin をクエリに付けて 1008 で拒否されるサーバーのテストが残った。これ以上の差し戻しは割に合わないと判断し、import の修正とテスト(`can_use_tool` 1 件、サーバー側 7 件)は Claude が書き直した。サーバー側のテストは、「応答中です」「interrupt」「不明な権限確認です」の処理を外すと失敗する(最後は応答待ちで固まる)ことを確かめた。
+
+### G4: 実装(radiant、1 回目: HTML と CSS)
+
+- `src/radiant/gui/static/index.html`、`style.css`、`app.js` を作成しました。HTML構造は指定された要素とidを含み、CSSはダーク/ライトテーマに対応した変数定義とレスポンシブデザインを実装しました。
+- `tests/test_gui_static.py` を作成し、静的ファイルの存在確認、HTML要素のid確認、CSS/JSの参照確認、外部URLの無効化、XSS対策のための禁止語確認、API経由での静的ファイルアクセス確認を行いました。
+- `uv run pytest -q tests/test_gui_static.py tests/test_gui_server.py` と `uv run ruff check .`、`uv run ruff format --check src tests` を実行し、すべてのテストが成功しました。
+
+### G4: 実装(radiant、2 回目: app.js)
+
+- `app.js`: 起動時に URL の `token` を読み、`/api/status` でバックエンドの状態を表示して `/ws` に接続する。サーバーから来た文字列はすべて `textContent` で入れる。ツール呼び出しは `details` で折りたたみ、結果は `tool_use_id` で同じ要素に追記する。権限確認は `dialog` で表示し、Esc は拒否として扱う。切断すると上部に表示し、3 秒ごとに再接続する。Enter で送信するが、日本語の変換確定(`isComposing`)では送らない。
+- サーバーはまだ `status` を送らないため、応答中かどうかは画面側で判断する(送信で応答中、`result` か「応答の処理中にエラーが発生しました」で待機)。作業ディレクトリの表示には、G5 でサーバーが `status` を送る必要がある。
+- レビュー(Claude): radiant は 2 回とも手数の上限で止まった。1 回目は switch 内の変数名の重複を直すのに手数を使い、2 回目は作業ディレクトリを見失って、Claude Code の会話履歴の置き場(`~/.claude/projects/C--projects-radiantCode/`)に `src/`・`tests/` のコピーを作っていた(リポジトリ外。中身は不要な別版)。本物には Esc の修正・デバッグ出力の削除・未接続時の送信防止・CSS の重複削除が入った。残ったテストの追記(type の網羅、`textContent`・`isComposing`)は Claude が書いた。
+- 手動確認(Claude、偽のセッションと uvicorn、内蔵ブラウザ): 送信→応答表示、経過秒数、ツールの展開と結果の追記、権限ダイアログ(許可・拒否・Esc)、中断、新規、サーバー停止→バナー→再接続を確かめた。`<b>` や `<img onerror>` を含む文字列は文字のまま表示された。**このとき、依存に WebSocket のライブラリが無く、uvicorn が `/ws` を受け付けない(`Unsupported upgrade request`)ことが分かった。** TestClient はこれを使わないためテストでは見つからない。手動確認は `uv run --with websockets` で行った。G5 で `websockets` を依存に追加する。
