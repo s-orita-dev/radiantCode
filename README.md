@@ -6,6 +6,66 @@ Anthropic Messages APIとOpenAI Chat Completions APIを相互変換し、SSE、�
 
 OllamaからClaude Codeを使う比較用の環境は、[docs/OLLAMA.md](docs/OLLAMA.md)を参照してください。
 
+## 特徴
+
+- **Claude Codeは無改変**: 環境変数で接続先をローカルのプロキシに向けるだけです。クラウドのAPIキーは子プロセスから取り除き、有料APIへ誤って接続しないようにします。
+- **Windows＋Radeonで完結**: llama.cpp（Vulkan既定、HIP切替可）でGGUFモデルを動かします。取得物はバージョンとSHA256を固定しています。
+- **長い作業への対策**: 履歴圧縮（EoCC）でコンテキスト超過を防ぎ、`<tool_call>`形式のテキストをツール呼び出しへ救済します。
+- **安全装置**: ツール実行前の検査（Guard）、`127.0.0.1`専用の待ち受け、トークン認証を備えます。
+- **周辺機能**: ブラウザ画面（`radiant gui`）、自律的な実装→採点ループ（`radiant loop`）、推論ベンチマーク（`radiant bench`）、Ollamaとの比較（`radiant compare`）があります。
+
+## 構成
+
+```mermaid
+flowchart LR
+    U[利用者] -->|CLI| CC[Claude Code]
+    U -->|ブラウザ| GUI[radiant gui<br/>127.0.0.1:8090]
+    GUI -->|Agent SDK| CC
+    CC -->|Anthropic Messages API| P[radiant proxy<br/>127.0.0.1:8082]
+    P -->|EoCC 圧縮 / Guard 検査 / 形式変換| P
+    P -->|OpenAI Chat Completions API| S[llama-server<br/>127.0.0.1:8080]
+    S --> M[(GGUF モデル)]
+```
+
+`radiant`（ランチャー）がproxyとllama-serverを起動・常駐させ、接続先とトークンを設定したClaude Codeを起動します。
+
+## コマンド一覧
+
+| コマンド | 用途 |
+|---|---|
+| `radiant` / `radiant -p "..."` | バックエンドを起動し、Claude Codeを対話／単発で実行 |
+| `radiant start` / `stop` / `status` | バックエンドの起動・停止・状態表示 |
+| `radiant logs server\|proxy` / `guardlog` | ログとGuardの記録を表示 |
+| `radiant gui` | ブラウザからClaude Codeを操作する画面を起動 |
+| `radiant loop init\|run\|status\|stop` | 自律的な実装→採点ループ |
+| `radiant bench` | llama-server単体の速度とツール選択の正確性を測定 |
+| `radiant compare` | Claude Code経由の実タスクでOllamaと比較 |
+
+## 動作環境と実測値
+
+開発・検証した環境は、Windows 11、AMD Radeon RX 9070 XT（16GB VRAM）、Ryzen 7 9800X3D、RAM 32GB です。既定モデル（Qwen3-Coder-30B-A3B Q4_K_M、コンテキスト64k、MoE層の一部をCPUへ退避）での実測は次のとおりです。
+
+| 項目 | 値 |
+|---|---|
+| prefill | 約430 tok/s（約20Kトークンで約46秒） |
+| 生成 | 約18 tok/s |
+| ツール選択の正確性 | 8/10（`radiant bench`） |
+| GUIでの簡単な作業（ファイル作成と表示） | 1回の応答に約40〜90秒 |
+
+詳細は[docs/BENCH.md](docs/BENCH.md)を参照してください。
+
+## ドキュメント
+
+| ファイル | 内容 |
+|---|---|
+| [docs/DESIGN.md](docs/DESIGN.md) | 全体設計 |
+| [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) | 実装上の補足と検証範囲 |
+| [docs/BENCH.md](docs/BENCH.md) | ベンチマークの手順と結果 |
+| [docs/OLLAMA.md](docs/OLLAMA.md) | Ollamaとの比較環境と`radiant compare` |
+| [docs/GUI_PLAN.md](docs/GUI_PLAN.md) | `radiant gui`の計画と実装メモ |
+| [docs/LOOP_PLAN.md](docs/LOOP_PLAN.md) | `radiant loop`の設計 |
+| [docs/LOOP_REPORT.md](docs/LOOP_REPORT.md) | `radiant loop`の実地試験の記録 |
+
 ## 導入
 
 Windows 11、Vulkan対応GPUドライバ、Git for Windows、[uv](https://docs.astral.sh/uv/getting-started/installation/)、[Claude Code](https://code.claude.com/docs/en/setup)を準備します。
@@ -75,6 +135,24 @@ uv run radiant gui --port 8091 --no-browser --cwd C:\projects\my-app
 - `--cwd`はClaude Codeの作業ディレクトリです（既定は実行した場所）。`--port`は`server.port`・`proxy.port`と同じにできません。既定値は`radiant.toml`の`[gui]`（`port`、`open_browser`）で変えられます。
 - `[claude] permission_mode = "bypassPermissions"`のときは、すべてのツールが確認なしで実行され、画面の権限確認は出ません。
 - 起動時に`ANTHROPIC_API_KEY`などの有料バックエンドの環境変数を消します。Claude Codeのセッション内（`CLAUDE*`変数を引き継ぐ環境）から起動すると、親の認証情報が優先されてプロキシが401を返すことがあります。通常のターミナルから起動してください。
+
+### 自律的な実装→採点ループ（radiant loop）
+
+仕様と評価器（テスト）を用意したプロジェクトで、radiantに「実装 → 採点 → 点数が上がった変更だけを残す」を人の介入なしで繰り返させます。
+
+```powershell
+uv run radiant loop init C:\projects\my-app       # loop.toml の雛形と .loop/ を作る
+uv run radiant loop run C:\projects\my-app --max-hours 6
+uv run radiant loop status C:\projects\my-app     # 点数の推移と項目の状態
+uv run radiant loop stop C:\projects\my-app       # 試行の切れ目で停止
+```
+
+- 点数が上がり、既存の合格項目を1つも壊していない変更だけをコミットします（ラチェット方式）。
+- 試行ごとに新しい会話で始め、経緯はファイル（`PROGRESS.md`）で渡します。
+- テスト・評価器・`loop.toml`の変更を含む試行は、点数に関係なく失格にします。
+- 改善が止まると、段階的に打開策を試します（任意でClaudeへ方針だけを相談）。
+
+対象はgitで管理されたプロジェクトで、作業はループ専用ブランチ（`loop/`で始まる名前）の上で行います。設計は[docs/LOOP_PLAN.md](docs/LOOP_PLAN.md)にあります。練習アプリでの6時間の実行では、公開テスト50件中最大42件、非公開テスト12件中最大8件に達しました（[docs/LOOP_REPORT.md](docs/LOOP_REPORT.md)）。
 
 ## 設定
 
@@ -196,6 +274,13 @@ uv run radiant bench --output .state/bench/qwen30b.json
 `bench`は約20Kトークンの固定プロンプト、生成速度、10件のツール選択とJSON引数の正確性を測定します。ツールは実行しません。prefill／生成の速度はllama-serverが返す`timings`を記録し、返されない値は`null`です。[docs/BENCH.md](docs/BENCH.md)に比較手順と未測定項目があります。
 
 ロールバック時は`radiant stop`後に、このプロジェクト内の`vendor/`、`models/`、`.state/`、`.venv/`を削除してください。モデルは大きいため、再利用予定があれば残してください。
+
+## 現状と制約
+
+- 個人の検証用プロジェクトです。動作確認はWindows 11＋RX 9070 XTの1台だけで、他のGPU・OSでは未確認です。
+- ローカルモデルのため、1回の応答に数十秒かかります。対話的に使うより、`radiant -p`や`radiant loop`でまとまった作業を任せる用途に向きます。遅さがGUI由来かモデル由来かの比較（CLIとの同一タスク計測）は未実施です。
+- 既定モデルは暫定で、9B〜14Bなど他のモデルとの比較は未実施です。
+- ライセンスは未設定です。
 
 ## 参照した一次資料
 
